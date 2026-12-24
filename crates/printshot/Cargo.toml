@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+[package]
+name = "printshot"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+rust-version.workspace = true
+
+# Phase 0: the CLI capture spikes build without system GTK development
+# files. The frozen-frame overlay lands behind the `gui` feature (Phase 1).
+[features]
+default = []
+gui = ["dep:gtk4", "dep:gdk4"]
+
+[dependencies]
+printshot-core = { path = "../printshot-core" }
+printshot-capture = { path = "../printshot-capture" }
+clap = { version = "4", features = ["derive"] }
+gtk4 = { version = "0.11", optional = true }
+gdk4 = { version = "0.11", optional = true }

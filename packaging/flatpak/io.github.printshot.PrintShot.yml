@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# DRAFT (Phase 0): not yet validated with flatpak-builder. Validation and
+# permission tuning (portal talk-names, X11 socket under both sessions,
+# clipboard lifetime inside the sandbox) are Phase 1 work — see
+# docs/phase0-results.md.
+app-id: io.github.printshot.PrintShot
+runtime: org.gnome.Platform
+runtime-version: '51'
+sdk: org.gnome.Sdk
+command: printshot
+
+finish-args:
+  - --share=ipc
+  - --socket=fallback-x11
+  - --socket=x11
+  - --socket=wayland
+  - --device=dri
+  # Screenshot portal (GNOME/KDE) — exact talk-name to confirm in Phase 1.
+  - --talk-name=org.freedesktop.portal.Desktop
+  - --talk-name=org.freedesktop.portal.Screenshot
+  # DE-specific screenshot accelerators (Phase 2/3, harmless if unused).
+  - --talk-name=org.kde.kwin.Screenshot
+  - --filesystem=xdg-pictures/screenshots:create
+
+buildsystem: simple
+build-commands:
+  - cargo build --release --frozen --features gui
+  - install -Dm755 target/release/printshot /app/bin/printshot
+
+sources:
+  - type: dir
+    path: ../..

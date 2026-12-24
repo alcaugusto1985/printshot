@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.printshot.PrintShot</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+  <name>PrintShot</name>
+  <summary>Screenshot and annotation tool for X11 and Wayland</summary>
+  <description>
+    <p>Fast screenshot capture with an immediate annotation editor,
+    working on X11 and Wayland across GNOME, KDE, XFCE and tiling
+    compositors.</p>
+  </description>
+  <launchable type="desktop-id">io.github.printshot.PrintShot.desktop</launchable>
+  <developer>
+    <name>PrintShot contributors</name>
+  </developer>
+  <url type="homepage">https://github.com/printshot/printshot</url>
+  <releases>
+    <release version="0.0.1" type="development">
+      <description>
+        <p>Phase 0 capture spikes: X11 and xdg-desktop-portal backends.</p>
+      </description>
+    </release>
+  </releases>
+</component>

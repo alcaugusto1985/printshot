@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=PrintShot
+Comment=Screenshot and annotation tool for X11 and Wayland
+Exec=printshot gui
+Icon=io.github.printshot.PrintShot
+Terminal=false
+Categories=Graphics;Utility;
+Keywords=screenshot;capture;annotate;
+StartupNotify=true
