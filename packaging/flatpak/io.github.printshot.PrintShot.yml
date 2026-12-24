@@ -1,8 +1,12 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# DRAFT (Phase 0): not yet validated with flatpak-builder. Validation and
-# permission tuning (portal talk-names, X11 socket under both sessions,
-# clipboard lifetime inside the sandbox) are Phase 1 work — see
-# docs/phase0-results.md.
+# Phase 0 validation build. Permission tuning (portal talk-names, X11
+# socket under both sessions, clipboard lifetime in the sandbox) is
+# Phase 1 work — see docs/phase0-results.md.
+#
+# The Rust toolchain comes from the official dist tarball source below:
+# the GNOME 51 SDK ships no cargo, and no rust extension is published
+# for the GNOME 51 SDK branch (flatpak-builder always resolves SDK
+# extensions against the SDK version, 51, which does not exist).
 app-id: io.github.printshot.PrintShot
 runtime: org.gnome.Platform
 runtime-version: '51'
@@ -22,11 +26,15 @@ finish-args:
   - --talk-name=org.kde.kwin.Screenshot
   - --filesystem=xdg-pictures/screenshots:create
 
-buildsystem: simple
-build-commands:
-  - cargo build --release --frozen --features gui
-  - install -Dm755 target/release/printshot /app/bin/printshot
-
-sources:
-  - type: dir
-    path: ../..
+modules:
+  - name: printshot
+    buildsystem: simple
+    build-commands:
+      - DIST=$(ls -d rust-1.100.1-x86_64-unknown-linux-gnu 2>/dev/null || echo .); "$DIST/install.sh" --prefix="$PWD/rust-toolchain" --components=rustc,cargo,rust-std-x86_64-unknown-linux-gnu && export PATH="$PWD/rust-toolchain/bin:$PATH" && cargo build --release --frozen --features gui
+      - install -Dm755 target/release/printshot /app/bin/printshot
+    sources:
+      - type: dir
+        path: ../..
+      - type: archive
+        url: https://static.rust-lang.org/dist/rust-1.100.1-x86_64-unknown-linux-gnu.tar.xz
+        sha256: cf0d1dc00dbccc0bc63ec0bdb3da8bafe3e969cb3fbfa36dc5e6205467a50fea

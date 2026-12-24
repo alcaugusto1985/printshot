@@ -3,10 +3,11 @@
 //! logged fallback chain.
 //!
 //! Phase 0 notes (see docs/phase0-results.md):
-//! - The portal backend needs an async runtime. `capture_blocking` builds a
-//!   small current-thread Tokio runtime for the CLI spikes; the GTK app in
-//!   Phase 1 must integrate zbus with the GLib main context instead of
-//!   blocking on a runtime inside the UI thread.
+//! - ashpd/zbus is built with the `async-io` runtime (not Tokio), so portal
+//!   calls run both on the GLib main context (GTK app, focused window
+//!   first) and under `capture_blocking`'s throwaway Tokio runtime (CLI).
+//! - Sandboxed portal requests need a focused parent window: GNOME
+//!   denies the screenshot access dialog to window-less requests.
 //! - The portal returns a URI only — no output geometry. Portal frames
 //!   therefore carry no `OutputInfo` until the app enriches them via GDK.
 
@@ -17,6 +18,7 @@ use async_trait::async_trait;
 use printshot_core::{CaptureRequest, CoreError, Frame};
 use thiserror::Error;
 
+pub use ashpd::WindowIdentifier;
 pub use portal::PortalBackend;
 pub use x11::X11Backend;
 
@@ -102,26 +104,24 @@ impl SessionKind {
 /// compositor's framebuffer — capturing it would "succeed" with a black or
 /// rootless image. Explicit `--backend x11` still tries it (mechanism smoke
 /// test), the same way Phase 0 tested it.
-pub fn backend_chain(kind: BackendKind) -> Vec<Box<dyn CaptureBackend>> {
+pub fn backend_chain(kind: BackendKind, parent: Option<String>) -> Vec<Box<dyn CaptureBackend>> {
+    // A parent window handle ("wayland:<exported-id>" / "x11:<xid>") lets
+    // the portal associate its permission dialog with the focused app
+    // window — required for sandboxed apps: GNOME refuses to show the
+    // screenshot access dialog for unfocused window-less requests
+    // ("Only the focused app is allowed...", Phase 0 sandbox finding).
+    let portal = |interactive: bool| PortalBackend::new(interactive, parent.clone());
     match kind {
         BackendKind::X11 => vec![Box::new(X11Backend)],
-        BackendKind::Portal => vec![Box::new(PortalBackend::non_interactive())],
+        BackendKind::Portal => vec![Box::new(portal(false))],
         BackendKind::Auto => match SessionKind::detect() {
-            SessionKind::X11 => vec![
-                Box::new(X11Backend),
-                Box::new(PortalBackend::non_interactive()),
-            ],
+            SessionKind::X11 => vec![Box::new(X11Backend), Box::new(portal(false))],
             // Wayland: portal ONLY (interactive retry is Phase 1 app-layer
             // work). X11 is excluded — under Wayland $DISPLAY is XWayland,
             // whose rootless root can fail outright (observed Phase 0:
             // GetImage Match error) or worse, "succeed" with a bogus image.
-            SessionKind::Wayland => vec![Box::new(PortalBackend::non_interactive())],
-            SessionKind::Unknown => {
-                vec![
-                    Box::new(PortalBackend::non_interactive()),
-                    Box::new(X11Backend),
-                ]
-            }
+            SessionKind::Wayland => vec![Box::new(portal(false))],
+            SessionKind::Unknown => vec![Box::new(portal(false)), Box::new(X11Backend)],
         },
     }
 }
@@ -141,9 +141,20 @@ pub async fn capture_with_chain(
     request: CaptureRequest,
     kind: BackendKind,
 ) -> Result<CaptureOutcome, CaptureError> {
+    capture_with_chain_parent(request, kind, None).await
+}
+
+/// Like `capture_with_chain`, but supplies a portal parent window handle
+/// (see `backend_chain`). The GTK app obtains it from its focused window
+/// via `ashpd::WindowIdentifier::from_native` and passes the Display form.
+pub async fn capture_with_chain_parent(
+    request: CaptureRequest,
+    kind: BackendKind,
+    parent: Option<String>,
+) -> Result<CaptureOutcome, CaptureError> {
     let started = std::time::Instant::now();
     let mut attempts = Vec::new();
-    for backend in backend_chain(kind) {
+    for backend in backend_chain(kind, parent) {
         match backend.capture(request).await {
             Ok(frame) => {
                 let name = frame.source.clone();

@@ -12,6 +12,7 @@
 
 use ashpd::desktop::screenshot::ScreenshotProxy;
 use ashpd::desktop::screenshot::{AvailableTargets, Screenshot};
+use ashpd::WindowIdentifier;
 use async_trait::async_trait;
 use printshot_core::{CaptureRequest, Frame, RgbaImage};
 
@@ -19,18 +20,41 @@ use crate::{apply_region, CaptureBackend, CaptureError};
 
 pub struct PortalBackend {
     interactive: bool,
+    /// Parent window handle ("wayland:<id>" / "x11:<xid>") from the app's
+    /// focused GTK window, when available. See `crate::backend_chain`.
+    parent: Option<String>,
 }
 
 impl PortalBackend {
+    pub fn new(interactive: bool, parent: Option<String>) -> Self {
+        Self {
+            interactive,
+            parent,
+        }
+    }
     /// `interactive=false`: no portal dialog of our own (GNOME/KDE return a
     /// plain fullscreen still). First-use permission may still prompt at
     /// the compositor level and grant a restore token; the retry-with-
     /// interactive flow is Phase 1 app-layer work.
     pub fn non_interactive() -> Self {
-        Self { interactive: false }
+        Self::new(false, None)
     }
     pub fn interactive() -> Self {
-        Self { interactive: true }
+        Self::new(true, None)
+    }
+}
+
+/// Parse a parent handle in Display form ("wayland:<exported-id>" or
+/// "x11:<xid>") into an `ashpd::WindowIdentifier`.
+fn parse_parent_handle(handle: &str) -> Option<WindowIdentifier> {
+    if let Some(id) = handle.strip_prefix("wayland:") {
+        Some(WindowIdentifier::from_xdg_foreign_exported(id.to_string()))
+    } else if let Some(xid) = handle.strip_prefix("x11:") {
+        xid.parse::<std::os::raw::c_ulong>()
+            .ok()
+            .map(WindowIdentifier::from_xid)
+    } else {
+        None
     }
 }
 
@@ -49,7 +73,9 @@ impl CaptureBackend for PortalBackend {
         // request fails. Failure to read targets must not sink a capture.
         let _targets: Option<AvailableTargets> = proxy.available_targets().await.ok();
 
+        let parent = self.parent.as_deref().and_then(parse_parent_handle);
         let portal_request = Screenshot::request()
+            .identifier(parent)
             .interactive(self.interactive)
             .modal(false)
             .send()

@@ -10,7 +10,7 @@ rust-version.workspace = true
 # files. The frozen-frame overlay lands behind the `gui` feature (Phase 1).
 [features]
 default = []
-gui = ["dep:gtk4", "dep:gdk4"]
+gui = ["dep:gtk4", "dep:gdk4", "printshot-capture/gtk4"]
 
 [dependencies]
 printshot-core = { path = "../printshot-core" }

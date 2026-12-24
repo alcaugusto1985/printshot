@@ -2,3 +2,8 @@
 *.png
 !docs/*.png
 .DS_Store
+# Local Flatpak validation artifacts (regenerated; see docs/phase0-results.md)
+/vendor/
+/.cargo/
+/build-dir/
+/.flatpak-builder/

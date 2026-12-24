@@ -216,11 +216,7 @@ fn cmd_probe(args: ProbeArgs) -> Result<(), String> {
 
 #[cfg(feature = "gui")]
 fn cmd_gui(args: FullArgs) -> Result<(), String> {
-    let outcome = capture(&args)?;
-    if args.out.is_some() || !args.raw {
-        save_or_stdout(&outcome.frame, &args.out, false)?;
-    }
-    run_overlay(outcome.frame)
+    run_overlay_capture(args)
 }
 
 #[cfg(not(feature = "gui"))]
@@ -228,33 +224,52 @@ fn cmd_gui(_args: FullArgs) -> Result<(), String> {
     Err("gui overlay not compiled in. Build with `--features gui` (requires libgtk-4-dev + pkg-config). Phase 0 capture spikes: use `full`/`probe`.".into())
 }
 
-/// Minimal frozen-frame overlay spike: fullscreen picture of the captured
-/// frame, Esc/click quits. Selection handles and multi-monitor windows are
-/// Phase 1 — this only proves a fullscreen toplevel can cover the session
-/// and receive input on the compositor it runs on.
+/// Frozen-frame overlay spike, window-first flow: present a focused
+/// fullscreen window, export its portal parent identifier, THEN capture
+/// through the portal and show the frozen frame in the window.
+/// Esc/click quits. The window-first order is required on GNOME:
+/// sandboxed window-less portal requests are denied because only the
+/// focused app may show the screenshot access dialog (Phase 0 finding).
+/// Selection handles and multi-monitor windows are Phase 1.
 #[cfg(feature = "gui")]
-fn run_overlay(frame: Frame) -> Result<(), String> {
+fn run_overlay_capture(args: FullArgs) -> Result<(), String> {
     use gtk4::prelude::*;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    let request = match &args.crop {
+        Some(c) => parse_crop(c)?,
+        None => CaptureRequest::Full,
+    };
+    let kind: BackendKind = args.backend.into();
+    let delay = Duration::from_millis(args.delay_ms);
+    let out = args.out.clone();
+    let raw = args.raw;
+    let error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let error_cell = error.clone();
 
     let app = gtk4::Application::builder()
-        .application_id("io.github.printshot.Phase0Spike")
+        .application_id("io.github.printshot.PrintShot")
         .build();
 
     app.connect_activate(move |app| {
-        let texture = gtk4::gdk::MemoryTexture::new(
-            frame.image.width as i32,
-            frame.image.height as i32,
-            gtk4::gdk::MemoryFormat::R8g8b8a8,
-            &gtk4::glib::Bytes::from(&frame.image.data[..]),
-            frame.image.width as usize * 4,
-        );
-        let picture = gtk4::Picture::for_paintable(&texture);
-
+        let picture = gtk4::Picture::new();
         let window = gtk4::ApplicationWindow::builder()
             .application(app)
             .decorated(false)
             .build();
         window.fullscreen();
+        // Fully transparent until the frozen frame arrives: the window
+        // must be mapped+focused for the portal dialog association, but
+        // alpha-0 pixels composite invisibly, so the screenshot taken
+        // while it is up shows the desktop, not this window.
+        let css = gtk4::CssProvider::new();
+        css.load_from_data("window { background: transparent; }");
+        gtk4::style_context_add_provider_for_display(
+            &gtk4::prelude::WidgetExt::display(&window),
+            &css,
+            gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
         window.set_child(Some(&picture));
 
         let app_quit = app.clone();
@@ -275,11 +290,68 @@ fn run_overlay(frame: Frame) -> Result<(), String> {
         picture.add_controller(click);
 
         window.present();
+
+        let window2 = window.clone();
+        let picture2 = picture.clone();
+        let app2 = app.clone();
+        let error_cell = error_cell.clone();
+        let out2 = out.clone();
+        gtk4::glib::spawn_future_local(async move {
+            if !delay.is_zero() {
+                gtk4::glib::timeout_future(delay).await;
+            }
+            // Wait until the surface exists so the exported handle is real.
+            let mut parent = None;
+            for _ in 0..20 {
+                if let Some(id) = printshot_capture::WindowIdentifier::from_native(&window2).await {
+                    parent = Some(id.to_string());
+                    break;
+                }
+                gtk4::glib::timeout_future(Duration::from_millis(50)).await;
+            }
+            match printshot_capture::capture_with_chain_parent(request, kind, parent).await {
+                Ok(outcome) => {
+                    if out2.is_some() || !raw {
+                        if let Err(e) = save_or_stdout(&outcome.frame, &out2, false) {
+                            eprintln!("printshot: gui save failed: {e}");
+                            *error_cell.lock().unwrap() = Some(e);
+                            app2.quit();
+                            return;
+                        }
+                    }
+                    eprintln!(
+                        "printshot: gui backend={} {}x{} in {}ms",
+                        outcome.backend,
+                        outcome.frame.image.width,
+                        outcome.frame.image.height,
+                        outcome.elapsed_ms
+                    );
+                    let texture = gtk4::gdk::MemoryTexture::new(
+                        outcome.frame.image.width as i32,
+                        outcome.frame.image.height as i32,
+                        gtk4::gdk::MemoryFormat::R8g8b8a8,
+                        &gtk4::glib::Bytes::from(&outcome.frame.image.data[..]),
+                        outcome.frame.image.width as usize * 4,
+                    );
+                    picture2.set_paintable(Some(&texture));
+                }
+                Err(e) => {
+                    eprintln!("printshot: gui capture failed: {e}");
+                    *error_cell.lock().unwrap() = Some(e.to_string());
+                    app2.quit();
+                }
+            }
+        });
     });
 
-    let status = app.run();
+    // Only argv[0]: GTK/GApplication would reject our own CLI options
+    // (e.g. --backend) as unknown GTK options.
+    let status = app.run_with_args(&["printshot"]);
     if status != gtk4::glib::ExitCode::SUCCESS {
         return Err("gtk application exited with error".into());
+    }
+    if let Some(e) = error.lock().unwrap().take() {
+        return Err(e);
     }
     Ok(())
 }

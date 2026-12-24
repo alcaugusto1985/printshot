@@ -1,8 +1,9 @@
 # Phase 0 results — capture spikes
 
-Date: 2026-12-23 · Status: **code complete; tested on 1 of 3 planned
-environments** (see "Still pending" — the go/no-go gate is only fully
-met after the pending matrix runs).
+Date: 2026-12-23 (Flatpak validation added 2026-12-24) · Status:
+**code complete; tested on 1 of 3 planned environments** (see "Still
+pending" — the go/no-go gate is only fully met after the pending
+matrix runs). Flatpak build + in-sandbox portal capture now validated.
 
 ## Environment tested
 
@@ -23,6 +24,9 @@ met after the pending matrix runs).
 | GTK overlay (frozen frame, fullscreen toplevel) | ✅ Compiles with `--features gui`; ran fullscreen on the live GNOME session and stayed responsive. Selection handles / per-monitor windows are Phase 1. |
 | Clipboard lifetime (Wayland) | 📌 `wl-copy --foreground` test: clipboard **survived the owner's death on GNOME** (Mutter caches selections). This is compositor-dependent (wlroots compositors without a manager lose it). ⇒ Keep the Phase 1 design: resident single instance owns the clipboard; verify per-DE in the matrix. |
 | Release binary (CLI-only build) | 3.8 MB stripped; `--help` in ~2 ms. Portal capture latency dominated by compositor + decode, not startup. |
+| Flatpak build (GNOME 51 runtime/SDK) | ✅ Built+installed (`--user`). Two draft-manifest bugs found by the real build: `buildsystem`/`build-commands`/`sources` belong to a **module**, not the manifest; and the GNOME 51 SDK ships no cargo and has no published rust SDK extension (builder always resolves extensions against SDK version 51) ⇒ toolchain is the official `rust-1.100.1` dist tarball **source** in the manifest, installed in-build. Crates are vendored locally (`cargo vendor` + `.cargo/config.toml`, gitignored; proper `flatpak-cargo-generator` sources are Phase 1). |
+| Portal capture **inside the sandbox** | ✅ Works via the `gui` window-first flow (3286×1080, ~650 ms after the one-time permission). CLI `probe` inside the sandbox is **denied**: GNOME shows the screenshot access dialog only for the *focused* app ("Only the focused app is allowed to show a system access dialog", `xdg-desktop-portal` journal). Native CLI runs are denied the same way when unfocused. ⇒ **Decision:** present a focused (fully transparent, alpha-0) fullscreen window first, export its handle (`WindowIdentifier::from_native`, xdg-foreign), capture with that parent, then show the frozen frame. Verified on host: captured PNG is the real desktop (792 distinct colors), the transparent window does not pollute it. `ashpd` switched to the `async-io` runtime so portal calls run on the GLib main context. |
+| Saving to host `~/Pictures/Screenshots` from sandbox | ⚠️ In-sandbox save returned Ok while running, but the PNG did **not** materialize in the host directory afterwards (direct-path writes don't persist as expected through the `xdg-pictures/screenshots` mount here). ⇒ Phase 1: save via the portal **FileChooser (SaveFile)** for Flatpak; direct paths are for native builds. |
 
 ## Design decisions locked by Phase 0
 
@@ -32,10 +36,16 @@ met after the pending matrix runs).
 2. **Auto chain on Wayland = portal only.** X11 is excluded because
    XWayland can fail (`Match`) or potentially return a bogus rootless
    image. Explicit `--backend x11` remains available for smoke tests.
-3. **Async caveat:** `capture_blocking` drives the portal on a throwaway
-   Tokio runtime (CLI spikes). Phase 1 must integrate `zbus`/`ashpd`
-   with the GLib main context instead of blocking the UI thread.
-4. **Outputs enrichment is an app-layer (GDK) responsibility**, not the
+3. **Async runtime:** `ashpd`/`zbus` uses the `async-io` runtime (not
+   Tokio), so portal calls run on the GLib main context from the GTK
+   app. `capture_blocking` (CLI) still drives the chain on a throwaway
+   Tokio runtime; that also reaches the portal (denials above are
+   focus/permission denials, not transport errors).
+4. **Window-first portal flow (sandbox requirement):** focused,
+   transparent toplevel first → parent identifier → capture → show
+   frozen frame. Unfocused CLI portal requests are denied by GNOME
+   when a permission dialog would be required.
+5. **Outputs enrichment is an app-layer (GDK) responsibility**, not the
    capture layer's — the portal simply does not provide geometry.
 
 ## Still pending (go/no-go gate for Phase 1)
@@ -45,9 +55,11 @@ met after the pending matrix runs).
 - [ ] **Fedora GNOME Wayland** and **KDE Plasma Wayland** runs of
       `probe --backend portal` (KDE portal behavior may differ; KWin
       D-Bus accelerator is Phase 2).
-- [ ] **Flatpak build** validation: `flatpak-builder` manifest (draft in
-      `packaging/flatpak/`), portal `talk-name`s, X11 socket in an X11
-      session, clipboard ownership inside the sandbox.
+- [x] **Flatpak build** validation: builds+installs; portal capture
+      inside the sandbox works via the window-first `gui` flow.
+- [ ] Flatpak follow-ups: save-to-host via FileChooser portal (direct
+      path writes did not persist to host `~/Pictures/Screenshots`),
+      X11 socket inside an X11 session, clipboard ownership in sandbox.
 - [ ] Fractional scaling (125/150%) capture + GDK output enrichment.
 
 ## Commands used
@@ -60,4 +72,13 @@ cargo build --release
 ./target/release/printshot full --raw > /tmp/opencode/phase0-raw.png
 cargo build --features gui   # needs libgtk-4-dev + pkg-config
 ./target/debug/printshot gui --backend portal
+
+# Flatpak (local validation; vendor/ + .cargo/config.toml are generated
+# locally and gitignored — see manifest header):
+cargo vendor vendor        # + .cargo/config.toml source replacement
+cargo clean
+flatpak-builder --user --install --force-clean build-dir \
+  packaging/flatpak/io.github.printshot.PrintShot.yml
+flatpak run io.github.printshot.PrintShot gui --backend portal \
+  --out ~/Pictures/Screenshots/phase0-flatpak-gui.png
 ```

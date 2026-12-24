@@ -6,9 +6,17 @@ license.workspace = true
 version.workspace = true
 rust-version.workspace = true
 
+[features]
+# Enables ashpd's Gtk4WindowIdentifier-based parent handles (app layer
+# turns a focused GTK window into a portal parent identifier string).
+gtk4 = ["ashpd/gtk4"]
+
 [dependencies]
 printshot-core = { path = "../printshot-core" }
-ashpd = { version = "0.14", features = ["screenshot"] }
+# async-io (not ashpd's default tokio feature): zbus then works on the
+# GLib main context, which the GTK app needs (focused window first,
+# portal capture second). CLI spikes still drive it via Tokio below.
+ashpd = { version = "0.14", default-features = false, features = ["screenshot", "async-io"] }
 async-trait = "0.1"
 image = { version = "0.25", default-features = false, features = ["png", "webp"] }
 thiserror = "2"
