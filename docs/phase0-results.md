@@ -58,10 +58,11 @@ matrix runs). Flatpak build + in-sandbox portal capture now validated.
   fullscreen window per output showing that output's crop; drag
   creates/moves, 8 handles resize, arrow keys nudge (Shift = 10px),
   Enter crops via `frame_pixel_rect` and saves, Esc cancels. Smoke
-  verified (2 windows created, no panics). **Still needs live manual
-  verification**: drag+Enter interaction, `fullscreen_on_monitor`
-  placement on GNOME/Wayland (may stack on the primary monitor), and
-  the 125/150% scaling runs.
+  verified (2 windows created, no panics). **Live manual verification
+  done 2026-12-28**: selection windows appear individually on each
+  monitor (`fullscreen_on_monitor` works on GNOME/Wayland) and areas
+  can be selected independently per monitor. Still pending: the
+  125/150% scaling runs.
 
 ## Still pending (go/no-go gate for Phase 1)
 
