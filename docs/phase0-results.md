@@ -19,7 +19,7 @@ matrix runs). Flatpak build + in-sandbox portal capture now validated.
 |---|---|
 | Portal Screenshot (`ashpd` 0.14, `interactive=false`) | ✅ PNG 3286×1080 in ~750 ms (release, 3 runs: 708–819 ms). Content verified (625 distinct colors in a 64×64 downscale). |
 | `full` (auto) + `full --raw` | ✅ Auto resolves to portal on Wayland; raw PNG to stdout decodes at identical size. |
-| X11 backend (`x11rb` GetImage on root) | ⚠️ Mechanism compiles and connects, but under Wayland `$DISPLAY` is XWayland rootless: `GetImage` fails with X11 `Match` error. **Valid only in a real X11 session** — still needs a true-X11 run. |
+| X11 backend (`x11rb` GetImage on root) | ⚠️ Under Wayland `$DISPLAY` is XWayland rootless: `GetImage` fails with X11 `Match` error (expected). ✅ **Real X11 session verified 2026-12-24** (XFCE on Xorg): `probe --backend x11` produced a valid PNG (`~/print-x11.png`, 1366×768 RGBA, content verified). Caveat: that XFCE session exposed a single 1366×768 output — multi-monitor X11 root geometry still to verify. |
 | Multi-monitor portal format | 📌 **Decision:** GNOME portal returns **one stitched image** of the whole virtual desktop (3286 = 1920+1366 logical width @ scale 1), **no output geometry**. ⇒ `Frame { image: single stitched, outputs: [] }`; the app layer enriches `outputs` from GDK monitors before any logical cropping (Phase 1). |
 | GTK overlay (frozen frame, fullscreen toplevel) | ✅ Compiles with `--features gui`; ran fullscreen on the live GNOME session and stayed responsive. Selection handles / per-monitor windows are Phase 1. |
 | Clipboard lifetime (Wayland) | 📌 `wl-copy --foreground` test: clipboard **survived the owner's death on GNOME** (Mutter caches selections). This is compositor-dependent (wlroots compositors without a manager lose it). ⇒ Keep the Phase 1 design: resident single instance owns the clipboard; verify per-DE in the matrix. |
@@ -50,8 +50,9 @@ matrix runs). Flatpak build + in-sandbox portal capture now validated.
 
 ## Still pending (go/no-go gate for Phase 1)
 
-- [ ] Real **X11 session** run (Ubuntu X11 / XFCE): `probe --backend x11`
-      must produce a valid PNG (expected to pass; only XWayland was tested).
+- [x] Real **X11 session** run (XFCE/Xorg, 2026-12-24): valid PNG
+      1366×768. Multi-monitor X11 root still unverified (single output
+      was exposed by that session).
 - [ ] **Fedora GNOME Wayland** and **KDE Plasma Wayland** runs of
       `probe --backend portal` (KDE portal behavior may differ; KWin
       D-Bus accelerator is Phase 2).
@@ -60,7 +61,10 @@ matrix runs). Flatpak build + in-sandbox portal capture now validated.
 - [ ] Flatpak follow-ups: save-to-host via FileChooser portal (direct
       path writes did not persist to host `~/Pictures/Screenshots`),
       X11 socket inside an X11 session, clipboard ownership in sandbox.
-- [ ] Fractional scaling (125/150%) capture + GDK output enrichment.
+- [ ] Fractional scaling (125/150%) live capture test. GDK output
+      enrichment (`enrich_outputs` in `printshot-core`, applied in the
+      `gui` flow) is implemented and verified at scale 1.0 on two
+      monitors (1920×1080 + 1366×768); 125/150% live runs still pending.
 
 ## Commands used
 

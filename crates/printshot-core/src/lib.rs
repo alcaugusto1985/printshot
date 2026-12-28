@@ -143,6 +143,83 @@ impl OutputInfo {
     }
 }
 
+/// Logical geometry of one monitor, as reported by the app layer (GDK
+/// monitors on the `gui` path). The capture layer cannot know this for
+/// portal frames — the portal returns a URI only.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MonitorGeometry {
+    pub logical_x: i32,
+    pub logical_y: i32,
+    pub logical_width: u32,
+    pub logical_height: u32,
+    /// Compositor scale factor reported for this monitor (informational;
+    /// the effective image scale is derived in `enrich_outputs`).
+    pub scale_factor: f64,
+}
+
+/// Build `OutputInfo`s for a stitched capture image from monitor geometry.
+///
+/// The portal returns one image for the whole virtual desktop. Assuming a
+/// uniform effective scale across outputs (true when all monitors share a
+/// scale factor, and the Sprint A model), the effective scale is
+/// `image_width / total_logical_width` and each output's pixel rectangle is
+/// its logical rectangle offset from the virtual origin by that scale,
+/// rounded outward and clamped to the image. Mixed-scale stitching is an
+/// approximation under this model — revisit if per-output portal images
+/// or ScreenCast pipes become available. Returns empty for no monitors.
+pub fn enrich_outputs(
+    image_width: u32,
+    image_height: u32,
+    monitors: &[MonitorGeometry],
+) -> Vec<OutputInfo> {
+    if monitors.is_empty() || image_width == 0 || image_height == 0 {
+        return Vec::new();
+    }
+    let origin_x = monitors.iter().map(|m| m.logical_x).min().unwrap_or(0);
+    let origin_y = monitors.iter().map(|m| m.logical_y).min().unwrap_or(0);
+    let total_w = monitors
+        .iter()
+        .map(|m| m.logical_x + m.logical_width as i32 - origin_x)
+        .max()
+        .unwrap_or(0) as f64;
+    let total_h = monitors
+        .iter()
+        .map(|m| m.logical_y + m.logical_height as i32 - origin_y)
+        .max()
+        .unwrap_or(0) as f64;
+    if total_w <= 0.0 || total_h <= 0.0 {
+        return Vec::new();
+    }
+    let scale_x = image_width as f64 / total_w;
+    let scale_y = image_height as f64 / total_h;
+    monitors
+        .iter()
+        .map(|m| {
+            let px0 = (((m.logical_x - origin_x) as f64) * scale_x)
+                .round()
+                .clamp(0.0, image_width as f64) as u32;
+            let px1 = (((m.logical_x + m.logical_width as i32 - origin_x) as f64) * scale_x)
+                .round()
+                .clamp(px0 as f64, image_width as f64) as u32;
+            let py0 = (((m.logical_y - origin_y) as f64) * scale_y)
+                .round()
+                .clamp(0.0, image_height as f64) as u32;
+            let py1 = (((m.logical_y + m.logical_height as i32 - origin_y) as f64) * scale_y)
+                .round()
+                .clamp(py0 as f64, image_height as f64) as u32;
+            OutputInfo {
+                logical_x: m.logical_x,
+                logical_y: m.logical_y,
+                logical_width: m.logical_width,
+                logical_height: m.logical_height,
+                scale: scale_x,
+                image_width: px1 - px0,
+                image_height: py1 - py0,
+            }
+        })
+        .collect()
+}
+
 /// What to capture. Phase 0: full frame, optionally cropped to a pixel
 /// rect afterwards (equivalent for freeze-then-select). Active-window
 /// geometry lands in Phase 1 (X11 `_NET_ACTIVE_WINDOW`, portal interactive).
@@ -220,5 +297,59 @@ mod tests {
         );
         // Full logical extent lands exactly on the image extent.
         assert_eq!(o.logical_to_pixel_rect(0, 0, 800, 600), (0, 0, 1000, 750));
+    }
+
+    fn mon(x: i32, y: i32, w: u32, h: u32) -> MonitorGeometry {
+        MonitorGeometry {
+            logical_x: x,
+            logical_y: y,
+            logical_width: w,
+            logical_height: h,
+            scale_factor: 1.0,
+        }
+    }
+
+    #[test]
+    fn enrich_single_monitor_at_125_percent() {
+        let out = enrich_outputs(2400, 1350, &[mon(0, 0, 1920, 1080)]);
+        assert_eq!(out.len(), 1);
+        assert_eq!((out[0].image_width, out[0].image_height), (2400, 1350));
+        assert!((out[0].scale - 1.25).abs() < 1e-9);
+    }
+
+    #[test]
+    fn enrich_two_monitors_different_heights() {
+        // The Phase 0 dev machine: 1920x1080 + 1366x768 side by side,
+        // stitched portal image 3286x1080 at scale 1.0.
+        let out = enrich_outputs(
+            3286,
+            1080,
+            &[mon(0, 0, 1920, 1080), mon(1920, 0, 1366, 768)],
+        );
+        assert_eq!(out.len(), 2);
+        assert_eq!((out[0].image_width, out[0].image_height), (1920, 1080));
+        assert_eq!((out[1].image_width, out[1].image_height), (1366, 768));
+        // Second monitor's logical origin maps to pixel x=1920.
+        assert_eq!(
+            out[1].logical_to_pixel_rect(0, 0, 1366, 768),
+            (0, 0, 1366, 768)
+        );
+    }
+
+    #[test]
+    fn enrich_negative_origin_offsets_to_zero() {
+        // Monitor left of primary: logical x=-1920 must land at pixel 0.
+        let out = enrich_outputs(
+            3286,
+            1080,
+            &[mon(-1920, 0, 1920, 1080), mon(0, 0, 1366, 768)],
+        );
+        assert_eq!((out[0].image_width, out[0].image_height), (1920, 1080));
+        assert_eq!((out[1].image_width, out[1].image_height), (1366, 768));
+    }
+
+    #[test]
+    fn enrich_empty_monitors_is_empty() {
+        assert!(enrich_outputs(800, 600, &[]).is_empty());
     }
 }

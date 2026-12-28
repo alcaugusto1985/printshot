@@ -224,6 +224,33 @@ fn cmd_gui(_args: FullArgs) -> Result<(), String> {
     Err("gui overlay not compiled in. Build with `--features gui` (requires libgtk-4-dev + pkg-config). Phase 0 capture spikes: use `full`/`probe`.".into())
 }
 
+/// Monitor geometry from GDK for the enrichment of portal frames
+/// (the portal returns a stitched image and no geometry).
+#[cfg(feature = "gui")]
+fn gdk_monitors(window: &gtk4::ApplicationWindow) -> Vec<printshot_core::MonitorGeometry> {
+    use gtk4::prelude::*;
+    let display = gtk4::prelude::WidgetExt::display(window);
+    let monitors = display.monitors();
+    let mut out = Vec::new();
+    for i in 0..monitors.n_items() {
+        let Some(obj) = monitors.item(i) else {
+            continue;
+        };
+        let Ok(m) = obj.downcast::<gtk4::gdk::Monitor>() else {
+            continue;
+        };
+        let g = m.geometry();
+        out.push(printshot_core::MonitorGeometry {
+            logical_x: g.x(),
+            logical_y: g.y(),
+            logical_width: g.width() as u32,
+            logical_height: g.height() as u32,
+            scale_factor: m.scale_factor() as f64,
+        });
+    }
+    out
+}
+
 /// Frozen-frame overlay spike, window-first flow: present a focused
 /// fullscreen window, export its portal parent identifier, THEN capture
 /// through the portal and show the frozen frame in the window.
@@ -310,7 +337,15 @@ fn run_overlay_capture(args: FullArgs) -> Result<(), String> {
                 gtk4::glib::timeout_future(Duration::from_millis(50)).await;
             }
             match printshot_capture::capture_with_chain_parent(request, kind, parent).await {
-                Ok(outcome) => {
+                Ok(mut outcome) => {
+                    if outcome.frame.outputs.is_empty() {
+                        let monitors = gdk_monitors(&window2);
+                        outcome.frame.outputs = printshot_core::enrich_outputs(
+                            outcome.frame.image.width,
+                            outcome.frame.image.height,
+                            &monitors,
+                        );
+                    }
                     if out2.is_some() || !raw {
                         if let Err(e) = save_or_stdout(&outcome.frame, &out2, false) {
                             eprintln!("printshot: gui save failed: {e}");
@@ -320,12 +355,25 @@ fn run_overlay_capture(args: FullArgs) -> Result<(), String> {
                         }
                     }
                     eprintln!(
-                        "printshot: gui backend={} {}x{} in {}ms",
+                        "printshot: gui backend={} {}x{} in {}ms outputs={}",
                         outcome.backend,
                         outcome.frame.image.width,
                         outcome.frame.image.height,
-                        outcome.elapsed_ms
+                        outcome.elapsed_ms,
+                        outcome.frame.outputs.len()
                     );
+                    for o in &outcome.frame.outputs {
+                        eprintln!(
+                            "printshot: gui output logical=({},{}) {}x{} scale={} image={}x{}",
+                            o.logical_x,
+                            o.logical_y,
+                            o.logical_width,
+                            o.logical_height,
+                            o.scale,
+                            o.image_width,
+                            o.image_height
+                        );
+                    }
                     let texture = gtk4::gdk::MemoryTexture::new(
                         outcome.frame.image.width as i32,
                         outcome.frame.image.height as i32,
