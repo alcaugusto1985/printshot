@@ -43,4 +43,4 @@ jobs:
       - name: Smoke check built app metadata
         run: |
           flatpak info --user --show-permissions io.github.printshot.PrintShot
-          flatpak run --command=printshot io.github.printshot.PrintShot --version
+          dbus-run-session -- flatpak run --command=printshot io.github.printshot.PrintShot --version
