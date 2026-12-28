@@ -61,8 +61,8 @@ matrix runs). Flatpak build + in-sandbox portal capture now validated.
   verified (2 windows created, no panics). **Live manual verification
   done 2026-12-28**: selection windows appear individually on each
   monitor (`fullscreen_on_monitor` works on GNOME/Wayland) and areas
-  can be selected independently per monitor. Still pending: the
-  125/150% scaling runs.
+  can be selected independently per monitor. Fractional scaling
+  verified 2026-12-28 (see pending list below).
 
 - **Sprint B — editor core foundation** ✅: `printshot-core::editor`
   with `Document` (immutable base + vector `Annotation`s: arrow, rect
@@ -112,7 +112,8 @@ matrix runs). Flatpak build + in-sandbox portal capture now validated.
 
 In order, nothing pulled forward into Phase 1:
 
-1. Live fractional-scaling verification (125%/150%) — Sprint A acceptance.
+1. ✅ Live fractional-scaling verification (125%/150%) — done 2026-12-28;
+   Sprint A acceptance met.
 2. Compatibility matrix: Fedora (GNOME) + KDE Plasma (VM smoke, bare
    metal for final acceptance).
 3. System tray + autostart resident mode, including the
@@ -135,13 +136,15 @@ In order, nothing pulled forward into Phase 1:
       D-Bus accelerator is Phase 2).
 - [x] **Flatpak build** validation: builds+installs; portal capture
       inside the sandbox works via the window-first `gui` flow.
-- [ ] Flatpak follow-ups: save-to-host via FileChooser portal (direct
-      path writes did not persist to host `~/Pictures/Screenshots`),
-      X11 socket inside an X11 session, clipboard ownership in sandbox.
-- [ ] Fractional scaling (125/150%) live capture test. GDK output
-      enrichment (`enrich_outputs` in `printshot-core`, applied in the
-      `gui` flow) is implemented and verified at scale 1.0 on two
-      monitors (1920×1080 + 1366×768); 125/150% live runs still pending.
+- [ ] Flatpak follow-up: X11 socket inside an X11 session. (FileChooser
+      save and resident clipboard were implemented in Sprint C and
+      live-verified 2026-12-28.)
+- [x] Fractional scaling live test (2026-12-28, user-run): works at
+      125% and 150%. Retained artifact at 125%: crop 1822×911 px =
+      1458×729 logical × 1.25 exactly, confirming the logical→pixel
+      mapping; at 150% the user reported correct behavior (no artifact
+      retained). GDK enrichment was already verified at scale 1.0 on
+      two monitors (1920×1080 + 1366×768).
 
 ## Commands used
 
