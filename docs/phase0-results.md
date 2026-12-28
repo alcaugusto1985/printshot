@@ -75,8 +75,8 @@ matrix runs). Flatpak build + in-sandbox portal capture now validated.
   custom color button, thickness scale, Rect fill toggle, Undo/Redo
   buttons, Save; Ctrl+S save, Ctrl+Z/Y undo/redo; text via popover
   entry with size spin). Smoke-verified startup (selection windows
-  intact, no panics); **live manual verification pending** (draw each
-  tool, move an object, undo/redo, text entry, save annotated PNG).
+  intact, no panics); **live manual verification approved 2026-12-28**
+  (all editor features exercised by the user).
 - **Sprint B — editor visual + pt-BR strings** ✅: floating translucent
   rounded toolbar card (grouped separators, checked-tool accent,
   selected-palette ring, accent Save button, tooltips) and all
@@ -92,7 +92,9 @@ matrix runs). Flatpak build + in-sandbox portal capture now validated.
   as an editable overlay — handles always grabbable, Select tool
   moves the selection or objects, drawing tools annotate in output
   pixels, and Save crops the rendered output to the current
-  selection. Needs live manual confirmation of the gesture flow.
+  selection. **Live manual verification approved 2026-12-28**: editor
+  auto-opens on mouse release, selection remains editable in the
+  editor, and the frosted toolbar backdrop renders as intended.
 
 ## Still pending (go/no-go gate for Phase 1)
 
