@@ -288,6 +288,9 @@ struct SelState {
     info: printshot_core::OutputInfo,
     selection: Option<(f64, f64, f64, f64)>,
     drag: Option<Drag>,
+    /// True once Enter opened the editor in this window; the selection
+    /// key handler then stands down (editor has its own shortcuts).
+    editing: bool,
 }
 
 #[cfg(feature = "gui")]
@@ -327,13 +330,11 @@ fn rect_from_points(x0: f64, y0: f64, x1: f64, y1: f64, lw: f64, lh: f64) -> (f6
 }
 
 #[cfg(feature = "gui")]
-fn confirm_selection(
+fn crop_for_selection(
     frame: &Frame,
     info: &printshot_core::OutputInfo,
     sel: (f64, f64, f64, f64),
-    out: &Option<PathBuf>,
-    raw: bool,
-) -> Result<PathBuf, String> {
+) -> Result<printshot_core::RgbaImage, String> {
     let (lx, ly, lw, lh) = (
         sel.0.round().max(0.0) as u32,
         sel.1.round().max(0.0) as u32,
@@ -344,10 +345,10 @@ fn confirm_selection(
         return Err("empty selection".into());
     }
     let (x, y, w, h) = info.frame_pixel_rect(lx, ly, lw, lh);
-    let crop = frame
+    let cropped = frame
         .crop_pixels(x, y, w, h)
         .map_err(|e| format!("crop {x},{y} {w}x{h}: {e}"))?;
-    save_or_stdout(&crop, out, raw)
+    Ok(cropped.image)
 }
 
 #[cfg(feature = "gui")]
@@ -371,7 +372,7 @@ fn draw_selection(ctx: &gtk4::cairo::Context, st: &SelState, alloc_w: f64, alloc
         let _ = ctx.paint();
         let _ = ctx.save();
         ctx.rectangle(x, y, w, h);
-        let _ = ctx.clip();
+        ctx.clip();
         let _ = ctx.set_source_surface(&st.surface, 0.0, 0.0);
         let _ = ctx.paint();
         let _ = ctx.restore();
@@ -416,11 +417,568 @@ fn draw_selection(ctx: &gtk4::cairo::Context, st: &SelState, alloc_w: f64, alloc
     }
 }
 
+// ---- Annotation editor (Sprint B UI) ----
+
+#[cfg(feature = "gui")]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Tool {
+    Select,
+    Arrow,
+    Rect,
+    Line,
+    Highlight,
+    Freehand,
+    Text,
+}
+
+#[cfg(feature = "gui")]
+#[allow(dead_code)] // `current`/`start` retained as drag-session state
+#[derive(Clone, Copy, Debug)]
+enum EditorDrag {
+    Shape {
+        start: (f64, f64),
+        current: (f64, f64),
+    },
+    FreehandDraw {
+        start: (f64, f64),
+    },
+    MoveObj {
+        id: printshot_core::editor::ObjectId,
+        start: (f64, f64),
+        last_delta: (f64, f64),
+        total_delta: (f64, f64),
+    },
+    TextPending {
+        start: (f64, f64),
+    },
+}
+
+#[cfg(feature = "gui")]
+struct EditorState {
+    history: printshot_core::editor::History,
+    tool: Tool,
+    color: printshot_core::editor::RgbaColor,
+    width: f64,
+    fill: bool,
+    preview: Option<printshot_core::editor::Annotation>,
+    drag: Option<EditorDrag>,
+    text_pos: Option<(f64, f64)>,
+}
+
+#[cfg(feature = "gui")]
+fn editor_export(
+    history: &printshot_core::editor::History,
+    out: &Option<PathBuf>,
+    raw: bool,
+) -> Result<PathBuf, String> {
+    let img = history
+        .document()
+        .render_to_rgba()
+        .map_err(|e| e.to_string())?;
+    let frame = Frame {
+        image: img,
+        outputs: Vec::new(),
+        source: "editor".into(),
+    };
+    save_or_stdout(&frame, out, raw)
+}
+
+#[cfg(feature = "gui")]
+#[allow(clippy::too_many_arguments)]
+fn make_shape(
+    tool: Tool,
+    color: printshot_core::editor::RgbaColor,
+    width: f64,
+    fill: bool,
+    start: (f64, f64),
+    current: (f64, f64),
+    lw: f64,
+    lh: f64,
+) -> Option<printshot_core::editor::Annotation> {
+    use printshot_core::editor::Annotation::*;
+    match tool {
+        Tool::Arrow => Some(Arrow {
+            from: start,
+            to: current,
+            color,
+            width,
+        }),
+        Tool::Line => Some(Line {
+            from: start,
+            to: current,
+            color,
+            width,
+        }),
+        Tool::Rect => {
+            let (x, y, w, h) = rect_from_points(start.0, start.1, current.0, current.1, lw, lh);
+            Some(Rect {
+                x,
+                y,
+                w,
+                h,
+                stroke: color,
+                fill: fill.then_some(printshot_core::editor::RgbaColor::new(
+                    color.r, color.g, color.b, 170,
+                )),
+                width,
+            })
+        }
+        Tool::Highlight => {
+            let (x, y, w, h) = rect_from_points(start.0, start.1, current.0, current.1, lw, lh);
+            Some(Highlight {
+                x,
+                y,
+                w,
+                h,
+                color: printshot_core::editor::RgbaColor::new(color.r, color.g, color.b, 90),
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Replace the selection window's content with the annotation editor
+/// for the confirmed crop: fullscreen drawing area (document rendered
+/// in image-pixel coordinates) plus a top toolbar overlay.
+#[cfg(feature = "gui")]
+#[allow(clippy::too_many_arguments)]
+fn show_editor(
+    app: &gtk4::Application,
+    window: &gtk4::ApplicationWindow,
+    frame: &Frame,
+    info: &printshot_core::OutputInfo,
+    sel: (f64, f64, f64, f64),
+    out: Option<PathBuf>,
+    raw: bool,
+    error_cell: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+) {
+    use gtk4::prelude::*;
+    use printshot_core::editor::{Annotation, Document, History, RgbaColor};
+
+    let crop = match crop_for_selection(frame, info, sel) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("printshot: editor crop failed: {e}");
+            *error_cell.lock().unwrap() = Some(e);
+            app.quit();
+            return;
+        }
+    };
+    let document = match Document::new(crop) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("printshot: editor init failed: {e}");
+            *error_cell.lock().unwrap() = Some(e.to_string());
+            app.quit();
+            return;
+        }
+    };
+
+    let state = std::rc::Rc::new(std::cell::RefCell::new(EditorState {
+        history: History::new(document),
+        tool: Tool::Arrow,
+        color: RgbaColor::RED,
+        width: 3.0,
+        fill: false,
+        preview: None,
+        drag: None,
+        text_pos: None,
+    }));
+
+    let area = gtk4::DrawingArea::new();
+    let st_draw = state.clone();
+    area.set_draw_func(move |_a, ctx, w, h| {
+        let st = st_draw.borrow();
+        let base = st.history.document().base();
+        let (bw, bh) = (base.width as f64, base.height as f64);
+        if bw <= 0.0 || bh <= 0.0 || w <= 0 || h <= 0 {
+            return;
+        }
+        ctx.scale(w as f64 / bw, h as f64 / bh);
+        st.history.document().render(ctx);
+        if let Some(p) = &st.preview {
+            printshot_core::editor::render_annotation(ctx, p);
+        }
+    });
+
+    // Text entry popover (anchored at the click point).
+    let popover = gtk4::Popover::new();
+    let pop_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    let entry = gtk4::Entry::new();
+    entry.set_placeholder_text(Some("Annotation text"));
+    let size_spin = gtk4::SpinButton::new(
+        Some(&gtk4::Adjustment::new(28.0, 8.0, 96.0, 1.0, 4.0, 4.0)),
+        0.0,
+        0,
+    );
+    pop_box.append(&entry);
+    pop_box.append(&size_spin);
+    popover.set_child(Some(&pop_box));
+    popover.set_parent(&area);
+    {
+        let st_t = state.clone();
+        let pop_t = popover.clone();
+        let area_t = area.clone();
+        let spin_t = size_spin.clone();
+        entry.connect_activate(move |entry| {
+            let text = entry.text().to_string();
+            if !text.trim().is_empty() {
+                let (pos, color) = {
+                    let st = st_t.borrow();
+                    (st.text_pos.unwrap_or((0.0, 0.0)), st.color)
+                };
+                st_t.borrow_mut().history.add(Annotation::Text {
+                    pos,
+                    text,
+                    font_family: "Sans".into(),
+                    font_size: spin_t.value(),
+                    color,
+                });
+                area_t.queue_draw();
+            }
+            entry.set_text("");
+            pop_t.popdown();
+        });
+    }
+
+    // --- Editor mouse gestures ---
+    let drag = gtk4::GestureDrag::new();
+    let st_b = state.clone();
+    let area_b = area.clone();
+    drag.connect_drag_begin(move |_g, x, y| {
+        let mut st = st_b.borrow_mut();
+        let base = st.history.document().base();
+        let alloc = area_b.allocation();
+        let (bw, bh) = (base.width as f64, base.height as f64);
+        let img = (
+            x * bw / alloc.width().max(1) as f64,
+            y * bh / alloc.height().max(1) as f64,
+        );
+        match st.tool {
+            Tool::Text => st.drag = Some(EditorDrag::TextPending { start: img }),
+            Tool::Freehand => {
+                let (color, width) = (st.color, st.width);
+                st.drag = Some(EditorDrag::FreehandDraw { start: img });
+                st.preview = Some(Annotation::Freehand {
+                    points: vec![img],
+                    color,
+                    width,
+                });
+            }
+            Tool::Select => {
+                let mut found = None;
+                for (id, ann) in st.history.document().objects().iter().rev() {
+                    let (bx, by, bw2, bh2) = ann.bounds();
+                    if img.0 >= bx && img.0 <= bx + bw2 && img.1 >= by && img.1 <= by + bh2 {
+                        found = Some(*id);
+                        break;
+                    }
+                }
+                st.drag = found.map(|id| EditorDrag::MoveObj {
+                    id,
+                    start: img,
+                    last_delta: (0.0, 0.0),
+                    total_delta: (0.0, 0.0),
+                });
+            }
+            _ => {
+                st.drag = Some(EditorDrag::Shape {
+                    start: img,
+                    current: img,
+                })
+            }
+        }
+    });
+    let st_u = state.clone();
+    let area_u = area.clone();
+    drag.connect_drag_update(move |_g, dx, dy| {
+        let mut st = st_u.borrow_mut();
+        let base = st.history.document().base();
+        let alloc = area_u.allocation();
+        let (bw, bh) = (base.width as f64, base.height as f64);
+        let (ddx, ddy) = (
+            dx * bw / alloc.width().max(1) as f64,
+            dy * bh / alloc.height().max(1) as f64,
+        );
+        match st.drag {
+            Some(EditorDrag::Shape { start, .. }) => {
+                let cur = (start.0 + ddx, start.1 + ddy);
+                st.drag = Some(EditorDrag::Shape {
+                    start,
+                    current: cur,
+                });
+                let (tool, color, width, fill) = (st.tool, st.color, st.width, st.fill);
+                st.preview = make_shape(tool, color, width, fill, start, cur, bw, bh);
+            }
+            Some(EditorDrag::FreehandDraw { start }) => {
+                let p = (start.0 + ddx, start.1 + ddy);
+                if let Some(Annotation::Freehand { points, .. }) = &mut st.preview {
+                    points.push(p);
+                }
+            }
+            Some(EditorDrag::MoveObj { id, .. }) => {
+                let prev = match st.drag {
+                    Some(EditorDrag::MoveObj { last_delta, .. }) => last_delta,
+                    _ => (0.0, 0.0),
+                };
+                let inc = (ddx - prev.0, ddy - prev.1);
+                let _ = st.history.document_mut().translate(id, inc.0, inc.1);
+                if let Some(EditorDrag::MoveObj {
+                    last_delta,
+                    total_delta,
+                    ..
+                }) = &mut st.drag
+                {
+                    *last_delta = (ddx, ddy);
+                    *total_delta = (ddx, ddy);
+                }
+            }
+            _ => {}
+        }
+        area_u.queue_draw();
+    });
+    let st_e = state.clone();
+    let area_e = area.clone();
+    let pop_e = popover.clone();
+    drag.connect_drag_end(move |_g, x, y| {
+        let mut st = st_e.borrow_mut();
+        match st.drag.take() {
+            Some(EditorDrag::Shape { .. }) => {
+                if st.tool != Tool::Text {
+                    if let Some(ann) = st.preview.take() {
+                        let ok = match &ann {
+                            Annotation::Rect { w, h, .. } | Annotation::Highlight { w, h, .. } => {
+                                *w >= 2.0 && *h >= 2.0
+                            }
+                            Annotation::Arrow { from, to, .. }
+                            | Annotation::Line { from, to, .. } => {
+                                ((to.0 - from.0).powi(2) + (to.1 - from.1).powi(2)).sqrt() >= 4.0
+                            }
+                            _ => true,
+                        };
+                        if ok {
+                            st.history.add(ann);
+                        }
+                    }
+                } else {
+                    st.preview = None;
+                }
+            }
+            Some(EditorDrag::FreehandDraw { .. }) => {
+                if let Some(ann) = st.preview.take() {
+                    if let Annotation::Freehand { points, .. } = &ann {
+                        if points.len() >= 2 {
+                            st.history.add(ann);
+                        }
+                    }
+                }
+            }
+            Some(EditorDrag::MoveObj {
+                id, total_delta, ..
+            }) => {
+                st.history.record_move(id, total_delta.0, total_delta.1);
+            }
+            Some(EditorDrag::TextPending { start }) => {
+                st.text_pos = Some(start);
+                drop(st);
+                pop_e.set_pointing_to(Some(&gtk4::gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+                pop_e.popup();
+                return;
+            }
+            None => {}
+        }
+        area_e.queue_draw();
+    });
+    area.add_controller(drag);
+
+    // --- Toolbar overlay ---
+    let toolbar = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    toolbar.set_halign(gtk4::Align::Center);
+    toolbar.set_valign(gtk4::Align::Start);
+    toolbar.set_margin_top(8);
+    toolbar.set_margin_start(8);
+    toolbar.set_margin_end(8);
+
+    let mut first_toggle: Option<gtk4::ToggleButton> = None;
+    for (tool, label) in [
+        (Tool::Select, "Select"),
+        (Tool::Arrow, "Arrow"),
+        (Tool::Rect, "Rect"),
+        (Tool::Line, "Line"),
+        (Tool::Highlight, "Highlight"),
+        (Tool::Freehand, "Draw"),
+        (Tool::Text, "Text"),
+    ] {
+        let b = gtk4::ToggleButton::with_label(label);
+        match &first_toggle {
+            Some(first) => b.set_group(Some(first)),
+            None => {
+                b.set_active(true);
+                first_toggle = Some(b.clone());
+            }
+        }
+        let st_t = state.clone();
+        b.connect_toggled(move |btn| {
+            if btn.is_active() {
+                st_t.borrow_mut().tool = tool;
+            }
+        });
+        toolbar.append(&b);
+    }
+
+    for c in [
+        RgbaColor::RED,
+        RgbaColor::new(255, 128, 0, 255),
+        RgbaColor::YELLOW,
+        RgbaColor::GREEN,
+        RgbaColor::BLUE,
+        RgbaColor::WHITE,
+        RgbaColor::BLACK,
+    ] {
+        let b = gtk4::Button::new();
+        let lab = gtk4::Label::new(None);
+        lab.set_markup(&format!(
+            "<span size='x-large' foreground='#{:02x}{:02x}{:02x}'>●</span>",
+            c.r, c.g, c.b
+        ));
+        b.set_child(Some(&lab));
+        let st_c = state.clone();
+        b.connect_clicked(move |_| {
+            st_c.borrow_mut().color = c;
+        });
+        toolbar.append(&b);
+    }
+
+    let color_btn = gtk4::ColorButton::with_rgba(&gtk4::gdk::RGBA::new(1.0, 0.0, 0.0, 1.0));
+    let st_cb = state.clone();
+    color_btn.connect_color_set(move |btn| {
+        let rgba = btn.rgba();
+        st_cb.borrow_mut().color = RgbaColor::new(
+            (rgba.red() * 255.0).round() as u8,
+            (rgba.green() * 255.0).round() as u8,
+            (rgba.blue() * 255.0).round() as u8,
+            (rgba.alpha() * 255.0).round() as u8,
+        );
+    });
+    toolbar.append(&color_btn);
+
+    let scale = gtk4::Scale::with_range(gtk4::Orientation::Horizontal, 1.0, 20.0, 1.0);
+    scale.set_value(3.0);
+    scale.set_size_request(120, -1);
+    let st_w = state.clone();
+    scale.connect_value_changed(move |s| {
+        st_w.borrow_mut().width = s.value();
+    });
+    toolbar.append(&scale);
+
+    let fill_btn = gtk4::CheckButton::with_label("Fill");
+    let st_f = state.clone();
+    fill_btn.connect_toggled(move |btn| {
+        st_f.borrow_mut().fill = btn.is_active();
+    });
+    toolbar.append(&fill_btn);
+
+    let undo_btn = gtk4::Button::with_label("Undo");
+    let st_undo = state.clone();
+    let area_u2 = area.clone();
+    undo_btn.connect_clicked(move |_| {
+        st_undo.borrow_mut().history.undo();
+        area_u2.queue_draw();
+    });
+    toolbar.append(&undo_btn);
+    let redo_btn = gtk4::Button::with_label("Redo");
+    let st_redo = state.clone();
+    let area_r = area.clone();
+    redo_btn.connect_clicked(move |_| {
+        st_redo.borrow_mut().history.redo();
+        area_r.queue_draw();
+    });
+    toolbar.append(&redo_btn);
+
+    let save_btn = gtk4::Button::with_label("Save");
+    let st_s = state.clone();
+    let out_s = out.clone();
+    let app_s = app.clone();
+    let err_s = error_cell.clone();
+    save_btn.connect_clicked(
+        move |_| match editor_export(&st_s.borrow().history, &out_s, raw) {
+            Ok(path) => {
+                eprintln!("printshot: editor saved {}", path.display());
+                app_s.quit();
+            }
+            Err(e) => {
+                eprintln!("printshot: editor save failed: {e}");
+                *err_s.lock().unwrap() = Some(e);
+                app_s.quit();
+            }
+        },
+    );
+    toolbar.append(&save_btn);
+
+    // --- Editor keyboard shortcuts: Ctrl+S save, Ctrl+Z/Y undo/redo ---
+    let ekeys = gtk4::EventControllerKey::new();
+    let st_k = state.clone();
+    let area_k = area.clone();
+    let out_k = out.clone();
+    let app_k = app.clone();
+    let err_k = error_cell.clone();
+    ekeys.connect_key_pressed(move |_, key, _code, mods| {
+        use gtk4::glib::Propagation;
+        if !mods.contains(gtk4::gdk::ModifierType::CONTROL_MASK) {
+            return Propagation::Proceed;
+        }
+        let Some(ch) = key.to_unicode().map(|c| c.to_ascii_lowercase()) else {
+            return Propagation::Proceed;
+        };
+        match ch {
+            's' => {
+                match editor_export(&st_k.borrow().history, &out_k, raw) {
+                    Ok(path) => {
+                        eprintln!("printshot: editor saved {}", path.display());
+                        app_k.quit();
+                    }
+                    Err(e) => {
+                        eprintln!("printshot: editor save failed: {e}");
+                        *err_k.lock().unwrap() = Some(e);
+                        app_k.quit();
+                    }
+                }
+                Propagation::Stop
+            }
+            'z' => {
+                let redo = mods.contains(gtk4::gdk::ModifierType::SHIFT_MASK);
+                let mut st = st_k.borrow_mut();
+                if redo {
+                    st.history.redo();
+                } else {
+                    st.history.undo();
+                }
+                area_k.queue_draw();
+                Propagation::Stop
+            }
+            'y' => {
+                st_k.borrow_mut().history.redo();
+                area_k.queue_draw();
+                Propagation::Stop
+            }
+            _ => Propagation::Proceed,
+        }
+    });
+    window.add_controller(ekeys);
+
+    let overlay = gtk4::Overlay::new();
+    overlay.set_child(Some(&area));
+    overlay.add_overlay(&toolbar);
+    window.set_child(Some(&overlay));
+    eprintln!("printshot: editor opened");
+}
+
 /// One fullscreen selection window per output, each showing that output's
 /// crop of the stitched frame. Drag creates/moves/resizes the selection
 /// (8 handles), arrow keys nudge it (Shift = 10px), Enter confirms
 /// (crops in frame pixels and saves), Esc cancels the whole app.
 #[cfg(feature = "gui")]
+#[allow(clippy::too_many_arguments)]
 fn show_selection_windows(
     app: &gtk4::Application,
     frame: std::rc::Rc<Frame>,
@@ -457,6 +1015,7 @@ fn show_selection_windows(
             info: *info,
             selection: None,
             drag: None,
+            editing: false,
         }));
 
         let area = gtk4::DrawingArea::new();
@@ -562,26 +1121,34 @@ fn show_selection_windows(
         let err_k = error_cell.clone();
         keys2.connect_key_pressed(move |_, key, _code, mods| {
             use gtk4::glib::Propagation;
+            if st_k.borrow().editing {
+                return Propagation::Proceed;
+            }
             let shift = mods.contains(gtk4::gdk::ModifierType::SHIFT_MASK);
             let step = if shift { 10.0 } else { 1.0 };
             match key {
                 gtk4::gdk::Key::Return | gtk4::gdk::Key::KP_Enter => {
                     let sel = st_k.borrow().selection;
                     if let Some(sel) = sel {
-                        match confirm_selection(&frame_k, &info_k, sel, &out_k, raw) {
-                            Ok(path) => {
-                                eprintln!(
-                                    "printshot: gui selection saved {}x{} -> {}",
-                                    sel.2.round() as i32,
-                                    sel.3.round() as i32,
-                                    path.display()
+                        match area_k
+                            .root()
+                            .and_then(|w| w.downcast::<gtk4::ApplicationWindow>().ok())
+                        {
+                            Some(win) => {
+                                st_k.borrow_mut().editing = true;
+                                show_editor(
+                                    &app_k,
+                                    &win,
+                                    &frame_k,
+                                    &info_k,
+                                    sel,
+                                    out_k.clone(),
+                                    raw,
+                                    err_k.clone(),
                                 );
-                                app_k.quit();
                             }
-                            Err(e) => {
-                                eprintln!("printshot: gui save failed: {e}");
-                                *err_k.lock().unwrap() = Some(e);
-                                app_k.quit();
+                            None => {
+                                eprintln!("printshot: gui: no root window for editor");
                             }
                         }
                         Propagation::Stop

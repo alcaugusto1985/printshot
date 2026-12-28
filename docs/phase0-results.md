@@ -68,8 +68,15 @@ matrix runs). Flatpak build + in-sandbox portal capture now validated.
   with `Document` (immutable base + vector `Annotation`s: arrow, rect
   w/ optional fill, line, highlight, freehand, text), Cairo rendering
   shared by interactive/export paths, `History` undo/redo, and PNG
-  export. Editor UI (tools/palette/text entry on the selection
-  windows) is the next chunk.
+  export.
+- **Sprint B — editor UI** ✅ implemented: Enter on a confirmed
+  selection opens the editor in that monitor's window (toolbar with
+  Select/Arrow/Rect/Line/Highlight/Draw/Text tools, preset palette +
+  custom color button, thickness scale, Rect fill toggle, Undo/Redo
+  buttons, Save; Ctrl+S save, Ctrl+Z/Y undo/redo; text via popover
+  entry with size spin). Smoke-verified startup (selection windows
+  intact, no panics); **live manual verification pending** (draw each
+  tool, move an object, undo/redo, text entry, save annotated PNG).
 
 ## Still pending (go/no-go gate for Phase 1)
 

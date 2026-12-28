@@ -374,7 +374,9 @@ fn stroke_line(
     let _ = ctx.stroke();
 }
 
-fn render_annotation(ctx: &cairo::Context, ann: &Annotation) {
+/// Paint a single annotation (also used by the editor to draw the
+/// in-progress preview shape before it is committed to history).
+pub fn render_annotation(ctx: &cairo::Context, ann: &Annotation) {
     match ann {
         Annotation::Arrow {
             from,
@@ -503,6 +505,23 @@ impl History {
 
     pub fn document(&self) -> &Document {
         &self.document
+    }
+
+    /// Direct mutable access for live drags; pair with `record_move`
+    /// on drop so the gesture becomes a single undoable command.
+    pub fn document_mut(&mut self) -> &mut Document {
+        &mut self.document
+    }
+
+    /// Record a move that was already applied live via `document_mut`.
+    /// Returns false for unknown ids or zero deltas.
+    pub fn record_move(&mut self, id: ObjectId, dx: f64, dy: f64) -> bool {
+        if (dx == 0.0 && dy == 0.0) || self.document.get(id).is_none() {
+            return false;
+        }
+        self.undo_stack.push(AppliedCommand::Moved { id, dx, dy });
+        self.redo_stack.clear();
+        true
     }
 
     pub fn can_undo(&self) -> bool {
@@ -713,6 +732,12 @@ mod tests {
         assert!(hist.document().objects().is_empty());
         assert!(hist.redo()); // redo add restores the object
         assert_eq!(hist.document().objects().len(), 1);
+        // Live-drag pattern: mutate directly, then record for undo.
+        hist.document_mut().translate(id, 2.0, 0.0).unwrap();
+        assert!(hist.record_move(id, 2.0, 0.0));
+        assert_eq!(hist.document().get(id).unwrap().bounds().0, 9.0);
+        assert!(hist.undo()); // undo the recorded live move
+        assert_eq!(hist.document().get(id).unwrap().bounds().0, 7.0);
         assert!(hist.undo());
         assert!(!hist.undo());
         assert!(!hist.remove(u64::MAX));
