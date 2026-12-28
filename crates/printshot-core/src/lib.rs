@@ -10,6 +10,7 @@ use std::path::Path;
 
 use thiserror::Error;
 
+pub mod config;
 pub mod editor;
 
 #[derive(Debug, Error)]
@@ -27,6 +28,43 @@ pub enum CoreError {
     },
     #[error("image encode/decode failed: {0}")]
     Image(String),
+}
+
+/// Encoded image format for saved files. Clipboard always uses PNG.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ExportFormat {
+    #[default]
+    Png,
+    WebP,
+}
+
+impl ExportFormat {
+    pub fn extension(&self) -> &'static str {
+        match self {
+            Self::Png => "png",
+            Self::WebP => "webp",
+        }
+    }
+    pub fn from_extension(ext: &str) -> Option<Self> {
+        match ext.to_ascii_lowercase().as_str() {
+            "png" => Some(Self::Png),
+            "webp" => Some(Self::WebP),
+            _ => None,
+        }
+    }
+    /// Infer format from a path's extension, if it has a known one.
+    pub fn from_path(path: &Path) -> Option<Self> {
+        path.extension()
+            .and_then(|e| e.to_str())
+            .and_then(Self::from_extension)
+    }
+}
+
+impl std::str::FromStr for ExportFormat {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        Self::from_extension(s).ok_or_else(|| format!("unknown format '{s}' (expected png|webp)"))
+    }
 }
 
 /// An RGBA8 image, row-major, no padding.
@@ -54,6 +92,33 @@ impl RgbaImage {
             height,
             data,
         })
+    }
+
+    pub fn encode_webp(&self) -> Result<Vec<u8>, CoreError> {
+        use image::ImageEncoder;
+        let img = image::RgbaImage::from_raw(self.width, self.height, self.data.clone())
+            .ok_or_else(|| CoreError::InvalidBuffer("from_raw rejected buffer".into()))?;
+        let mut out = Vec::new();
+        image::codecs::webp::WebPEncoder::new_lossless(&mut out)
+            .write_image(
+                img.as_raw(),
+                img.width(),
+                img.height(),
+                image::ColorType::Rgba8.into(),
+            )
+            .map_err(|e| CoreError::Image(e.to_string()))?;
+        Ok(out)
+    }
+
+    pub fn encode(&self, format: ExportFormat) -> Result<Vec<u8>, CoreError> {
+        match format {
+            ExportFormat::Png => self.encode_png(),
+            ExportFormat::WebP => self.encode_webp(),
+        }
+    }
+
+    pub fn save_encoded(&self, path: &Path, format: ExportFormat) -> Result<(), CoreError> {
+        std::fs::write(path, self.encode(format)?).map_err(|e| CoreError::Image(e.to_string()))
     }
 
     pub fn save_png(&self, path: &Path) -> Result<(), CoreError> {
@@ -286,6 +351,18 @@ mod tests {
         let im = RgbaImage::new(4, 1, data).unwrap();
         let c = im.crop(1, 0, 2, 1).unwrap();
         assert_eq!(c.data, vec![1, 0, 0, 255, 2, 0, 0, 255]);
+    }
+
+    #[test]
+    fn encode_webp_has_riff_magic_and_format_inference() {
+        let bytes = img(4, 4).encode_webp().unwrap();
+        assert_eq!(&bytes[0..4], b"RIFF");
+        assert_eq!(&bytes[8..12], b"WEBP");
+        assert_eq!(
+            ExportFormat::from_path(Path::new("a/b.WEBP")),
+            Some(ExportFormat::WebP)
+        );
+        assert_eq!(ExportFormat::from_path(Path::new("a/b.tiff")), None);
     }
 
     #[test]

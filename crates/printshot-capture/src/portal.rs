@@ -91,13 +91,20 @@ impl CaptureBackend for PortalBackend {
     }
 }
 
-fn load_uri_image(uri: String) -> Result<Frame, CaptureError> {
-    let path = uri
-        .strip_prefix("file://")
-        .ok_or_else(|| CaptureError::Failed(format!("portal returned non-file URI: {uri}")))?;
+/// Convert a `file://` portal URI to a local path (percent-decoded).
+/// Returns None for non-file URIs. Used by screenshot results and by
+/// the app's FileChooser save flow.
+pub fn file_uri_to_path(uri: &str) -> Option<std::path::PathBuf> {
+    let path = uri.strip_prefix("file://")?;
     // Percent-encoding in portal URIs is rare (paths under ~/.cache), but a
     // literal '%' in a username would corrupt the path if left encoded.
-    let decoded = percent_decode(path);
+    Some(std::path::PathBuf::from(percent_decode(path)))
+}
+
+fn load_uri_image(uri: String) -> Result<Frame, CaptureError> {
+    let decoded = file_uri_to_path(&uri)
+        .ok_or_else(|| CaptureError::Failed(format!("portal returned non-file URI: {uri}")))?;
+    let decoded = decoded.display().to_string();
     let img = image::ImageReader::open(&decoded)
         .map_err(|e| CaptureError::Failed(format!("open portal image {decoded}: {e}")))?
         .decode()

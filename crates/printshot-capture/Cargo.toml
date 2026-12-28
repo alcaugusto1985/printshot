@@ -16,7 +16,7 @@ printshot-core = { path = "../printshot-core" }
 # async-io (not ashpd's default tokio feature): zbus then works on the
 # GLib main context, which the GTK app needs (focused window first,
 # portal capture second). CLI spikes still drive it via Tokio below.
-ashpd = { version = "0.14", default-features = false, features = ["screenshot", "async-io"] }
+ashpd = { version = "0.14", default-features = false, features = ["screenshot", "async-io", "file_chooser"] }
 async-trait = "0.1"
 image = { version = "0.25", default-features = false, features = ["png", "webp"] }
 thiserror = "2"

@@ -18,7 +18,9 @@ use async_trait::async_trait;
 use printshot_core::{CaptureRequest, CoreError, Frame};
 use thiserror::Error;
 
+pub use ashpd::desktop::file_chooser::SelectedFiles as FileChooser;
 pub use ashpd::WindowIdentifier;
+pub use portal::file_uri_to_path;
 pub use portal::PortalBackend;
 pub use x11::X11Backend;
 

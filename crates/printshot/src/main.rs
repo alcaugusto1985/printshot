@@ -11,7 +11,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::{Parser, Subcommand, ValueEnum};
 use printshot_capture::{capture_blocking, BackendKind, SessionKind};
-use printshot_core::{CaptureRequest, Frame};
+use printshot_core::config::PrintShotConfig;
+use printshot_core::{CaptureRequest, ExportFormat, Frame};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -95,18 +96,47 @@ fn parse_crop(s: &str) -> Result<CaptureRequest, String> {
     })
 }
 
-fn default_out_path() -> PathBuf {
-    let base = std::env::var_os("XDG_PICTURES_DIR")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Pictures")))
-        .unwrap_or_else(|| PathBuf::from("."));
+#[derive(Clone)]
+struct SaveOpts {
+    out: Option<PathBuf>,
+    raw: bool,
+    save_dir: Option<PathBuf>,
+    format: ExportFormat,
+}
+
+impl SaveOpts {
+    fn new(out: Option<PathBuf>, raw: bool, config: &PrintShotConfig) -> Self {
+        // An explicit output extension wins over the configured format.
+        let format = out
+            .as_ref()
+            .and_then(|p| ExportFormat::from_path(p))
+            .unwrap_or(config.format);
+        Self {
+            out,
+            raw,
+            save_dir: config.save_dir.clone(),
+            format,
+        }
+    }
+}
+
+fn default_out_path(save_dir: Option<&std::path::Path>, format: ExportFormat) -> PathBuf {
+    let dir = match save_dir {
+        Some(d) => d.to_path_buf(),
+        None => {
+            let base = std::env::var_os("XDG_PICTURES_DIR")
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Pictures")))
+                .unwrap_or_else(|| PathBuf::from("."));
+            base.join("Screenshots")
+        }
+    };
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    base.join("Screenshots")
-        .join(format!("printshot-{secs}.png"))
+    dir.join(format!("printshot-{secs}.{}", format.extension()))
 }
 
 fn capture(args: &FullArgs) -> Result<printshot_capture::CaptureOutcome, String> {
@@ -124,9 +154,9 @@ fn capture(args: &FullArgs) -> Result<printshot_capture::CaptureOutcome, String>
     capture_blocking(request, args.backend.into()).map_err(|e| e.to_string())
 }
 
-fn save_or_stdout(frame: &Frame, out: &Option<PathBuf>, raw: bool) -> Result<PathBuf, String> {
-    if raw {
-        let bytes = frame.image.encode_png().map_err(|e| e.to_string())?;
+fn save_or_stdout(frame: &Frame, opts: &SaveOpts) -> Result<PathBuf, String> {
+    if opts.raw {
+        let bytes = frame.image.encode(opts.format).map_err(|e| e.to_string())?;
         let mut stdout = std::io::stdout().lock();
         stdout
             .write_all(&bytes)
@@ -134,20 +164,24 @@ fn save_or_stdout(frame: &Frame, out: &Option<PathBuf>, raw: bool) -> Result<Pat
         stdout.flush().map_err(|e| format!("flush stdout: {e}"))?;
         return Ok(PathBuf::from("-"));
     }
-    let path = out.clone().unwrap_or_else(default_out_path);
+    let path = opts
+        .out
+        .clone()
+        .unwrap_or_else(|| default_out_path(opts.save_dir.as_deref(), opts.format));
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
     }
     frame
         .image
-        .save_png(&path)
+        .save_encoded(&path, opts.format)
         .map_err(|e| format!("save {}: {e}", path.display()))?;
     Ok(path)
 }
 
-fn cmd_full(args: FullArgs) -> Result<(), String> {
+fn cmd_full(args: FullArgs, config: &PrintShotConfig) -> Result<(), String> {
     let outcome = capture(&args)?;
-    let path = save_or_stdout(&outcome.frame, &args.out, args.raw)?;
+    let opts = SaveOpts::new(args.out.clone(), args.raw, config);
+    let path = save_or_stdout(&outcome.frame, &opts)?;
     if !args.raw {
         eprintln!(
             "printshot: backend={} {}x{} in {}ms -> {}",
@@ -215,12 +249,12 @@ fn cmd_probe(args: ProbeArgs) -> Result<(), String> {
 }
 
 #[cfg(feature = "gui")]
-fn cmd_gui(args: FullArgs) -> Result<(), String> {
-    run_overlay_capture(args)
+fn cmd_gui(args: FullArgs, config: &PrintShotConfig) -> Result<(), String> {
+    run_overlay_capture(args, config)
 }
 
 #[cfg(not(feature = "gui"))]
-fn cmd_gui(_args: FullArgs) -> Result<(), String> {
+fn cmd_gui(_args: FullArgs, _config: &PrintShotConfig) -> Result<(), String> {
     Err("gui overlay not compiled in. Build with `--features gui` (requires libgtk-4-dev + pkg-config). Phase 0 capture spikes: use `full`/`probe`.".into())
 }
 
@@ -461,8 +495,9 @@ struct EditorState {
     text_pos: Option<(f64, f64)>,
 }
 
+/// Render the document and crop to the current selection (if any).
 #[cfg(feature = "gui")]
-fn editor_save(st: &EditorState, out: &Option<PathBuf>, raw: bool) -> Result<PathBuf, String> {
+fn editor_render_cropped(st: &EditorState) -> Result<printshot_core::RgbaImage, String> {
     let img = st
         .history
         .document()
@@ -493,7 +528,120 @@ fn editor_save(st: &EditorState, out: &Option<PathBuf>, raw: bool) -> Result<Pat
     } else {
         frame
     };
-    save_or_stdout(&frame, out, raw)
+    Ok(frame.image)
+}
+
+/// Save the annotated crop. Inside Flatpak (no explicit `--out`), the
+/// FileChooser portal is used — direct host-path writes do not persist
+/// reliably through the sandbox (Phase 0 finding). Native builds write
+/// directly (config save_dir / default Pictures path).
+#[cfg(feature = "gui")]
+async fn editor_save_async(
+    img: &printshot_core::RgbaImage,
+    opts: &SaveOpts,
+) -> Result<PathBuf, String> {
+    let in_flatpak = std::env::var_os("FLATPAK_ID").is_some();
+    if in_flatpak && opts.out.is_none() && !opts.raw {
+        let name = default_out_path(None, opts.format)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| format!("printshot.{}", opts.format.extension()));
+        let request = printshot_capture::FileChooser::save_file()
+            .title(Some("Salvar captura"))
+            .current_name(Some(name.as_str()))
+            .modal(Some(false))
+            .send()
+            .await
+            .map_err(|e| format!("save portal send: {e}"))?;
+        let response = request
+            .response()
+            .map_err(|e| format!("save portal response: {e}"))?;
+        let uri = response
+            .uris()
+            .first()
+            .map(|u| u.as_str().to_string())
+            .ok_or_else(|| "save portal returned no URI".to_string())?;
+        let path = printshot_capture::file_uri_to_path(&uri)
+            .ok_or_else(|| format!("save portal returned non-file URI: {uri}"))?;
+        img.save_encoded(&path, opts.format)
+            .map_err(|e| format!("save {}: {e}", path.display()))?;
+        return Ok(path);
+    }
+    let frame = Frame {
+        image: img.clone(),
+        outputs: Vec::new(),
+        source: "editor".into(),
+    };
+    save_or_stdout(&frame, opts)
+}
+
+/// Copy the annotated crop to the clipboard and keep the process alive
+/// (resident) so clipboard ownership survives the editor windows:
+/// holds the application, then closes all windows. The GDK clipboard
+/// keeps the texture alive with the process; a later launch (single
+/// instance) reactivates the app, and Esc/quit exits it.
+#[cfg(feature = "gui")]
+fn editor_copy_and_reside(st: &EditorState, app: &gtk4::Application) -> Result<(), String> {
+    use gtk4::prelude::*;
+    let img = editor_render_cropped(st)?;
+    let texture = gtk4::gdk::MemoryTexture::new(
+        img.width as i32,
+        img.height as i32,
+        gtk4::gdk::MemoryFormat::R8g8b8a8,
+        &gtk4::glib::Bytes::from(&img.data[..]),
+        img.width as usize * 4,
+    );
+    let display = gtk4::gdk::Display::default().ok_or("no GDK display")?;
+    display.clipboard().set_texture(&texture);
+    // gtk4-rs `hold()` returns a guard that releases on drop; forget it
+    // so the process stays resident holding clipboard ownership until
+    // an explicit quit (new activation reuses this instance).
+    std::mem::forget(app.hold());
+    for w in app.windows() {
+        w.close();
+    }
+    eprintln!(
+        "printshot: editor copied {}x{} to clipboard (resident)",
+        img.width, img.height
+    );
+    Ok(())
+}
+
+#[cfg(feature = "gui")]
+fn tool_name(tool: Tool) -> &'static str {
+    match tool {
+        Tool::Select => "select",
+        Tool::Arrow => "arrow",
+        Tool::Rect => "rect",
+        Tool::Line => "line",
+        Tool::Highlight => "highlight",
+        Tool::Freehand => "freehand",
+        Tool::Text => "text",
+    }
+}
+
+#[cfg(feature = "gui")]
+fn tool_from_name(name: &str) -> Option<Tool> {
+    Some(match name {
+        "select" => Tool::Select,
+        "arrow" => Tool::Arrow,
+        "rect" => Tool::Rect,
+        "line" => Tool::Line,
+        "highlight" => Tool::Highlight,
+        "freehand" => Tool::Freehand,
+        "text" => Tool::Text,
+        _ => return None,
+    })
+}
+
+#[cfg(feature = "gui")]
+fn persist_config(config: &PrintShotConfig, st: &EditorState) {
+    let mut cfg = config.clone();
+    cfg.last_tool = Some(tool_name(st.tool).to_string());
+    cfg.last_color = Some(st.color.to_hex());
+    if let Err(e) = cfg.save() {
+        eprintln!("printshot: config save failed: {e}");
+    }
 }
 
 #[cfg(feature = "gui")]
@@ -566,6 +714,7 @@ fn show_editor(
     out: Option<PathBuf>,
     raw: bool,
     error_cell: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    config: PrintShotConfig,
 ) {
     use gtk4::prelude::*;
     use printshot_core::editor::{Annotation, Document, History, RgbaColor};
@@ -580,12 +729,22 @@ fn show_editor(
         }
     };
 
+    let initial_tool = config
+        .last_tool
+        .as_deref()
+        .and_then(tool_from_name)
+        .unwrap_or(Tool::Arrow);
+    let initial_color = config
+        .last_color
+        .as_deref()
+        .and_then(RgbaColor::from_hex)
+        .unwrap_or(RgbaColor::RED);
     let state = std::rc::Rc::new(std::cell::RefCell::new(EditorState {
         history: History::new(document),
         info: *info,
         selection: Some(sel),
-        tool: Tool::Arrow,
-        color: RgbaColor::RED,
+        tool: initial_tool,
+        color: initial_color,
         width: 3.0,
         fill: false,
         preview: None,
@@ -995,10 +1154,17 @@ fn show_editor(
         let b = gtk4::ToggleButton::with_label(label);
         b.set_tooltip_text(Some(tip));
         match &first_toggle {
-            Some(first) => b.set_group(Some(first)),
+            Some(first) => {
+                b.set_group(Some(first));
+                if tool == initial_tool {
+                    b.set_active(true);
+                }
+            }
             None => {
-                b.set_active(true);
                 first_toggle = Some(b.clone());
+                if tool == initial_tool {
+                    b.set_active(true);
+                }
             }
         }
         let st_t = state.clone();
@@ -1107,6 +1273,22 @@ fn show_editor(
     });
     toolbar.append(&redo_btn);
 
+    let copy_btn = gtk4::Button::with_label("Copiar");
+    copy_btn.set_tooltip_text(Some("Copiar para a área de transferência (Ctrl+C)"));
+    let st_c2 = state.clone();
+    let app_c2 = app.clone();
+    let err_c2 = error_cell.clone();
+    let cfg_c = config.clone();
+    copy_btn.connect_clicked(move |_| {
+        persist_config(&cfg_c, &st_c2.borrow());
+        if let Err(e) = editor_copy_and_reside(&st_c2.borrow(), &app_c2) {
+            eprintln!("printshot: editor copy failed: {e}");
+            *err_c2.lock().unwrap() = Some(e);
+            app_c2.quit();
+        }
+    });
+    toolbar.append(&copy_btn);
+
     let save_btn = gtk4::Button::with_label("Salvar");
     save_btn.add_css_class("save-btn");
     save_btn.set_tooltip_text(Some("Salvar imagem anotada (Ctrl+S)"));
@@ -1114,16 +1296,34 @@ fn show_editor(
     let out_s = out.clone();
     let app_s = app.clone();
     let err_s = error_cell.clone();
-    save_btn.connect_clicked(move |_| match editor_save(&st_s.borrow(), &out_s, raw) {
-        Ok(path) => {
-            eprintln!("printshot: editor saved {}", path.display());
-            app_s.quit();
-        }
-        Err(e) => {
-            eprintln!("printshot: editor save failed: {e}");
-            *err_s.lock().unwrap() = Some(e);
-            app_s.quit();
-        }
+    let cfg_s = config.clone();
+    save_btn.connect_clicked(move |_| {
+        persist_config(&cfg_s, &st_s.borrow());
+        let img = match editor_render_cropped(&st_s.borrow()) {
+            Ok(i) => i,
+            Err(e) => {
+                eprintln!("printshot: editor save failed: {e}");
+                *err_s.lock().unwrap() = Some(e);
+                app_s.quit();
+                return;
+            }
+        };
+        let opts = SaveOpts::new(out_s.clone(), raw, &cfg_s);
+        let app2 = app_s.clone();
+        let err2 = err_s.clone();
+        gtk4::glib::spawn_future_local(async move {
+            match editor_save_async(&img, &opts).await {
+                Ok(path) => {
+                    eprintln!("printshot: editor saved {}", path.display());
+                    app2.quit();
+                }
+                Err(e) => {
+                    eprintln!("printshot: editor save failed: {e}");
+                    *err2.lock().unwrap() = Some(e);
+                    app2.quit();
+                }
+            }
+        });
     });
     toolbar.append(&save_btn);
 
@@ -1134,6 +1334,7 @@ fn show_editor(
     let out_k = out.clone();
     let app_k = app.clone();
     let err_k = error_cell.clone();
+    let cfg_k = config.clone();
     ekeys.connect_key_pressed(move |_, key, _code, mods| {
         use gtk4::glib::Propagation;
         if !mods.contains(gtk4::gdk::ModifierType::CONTROL_MASK) {
@@ -1144,16 +1345,40 @@ fn show_editor(
         };
         match ch {
             's' => {
-                match editor_save(&st_k.borrow(), &out_k, raw) {
-                    Ok(path) => {
-                        eprintln!("printshot: editor saved {}", path.display());
-                        app_k.quit();
+                persist_config(&cfg_k, &st_k.borrow());
+                match editor_render_cropped(&st_k.borrow()) {
+                    Ok(img) => {
+                        let opts = SaveOpts::new(out_k.clone(), raw, &cfg_k);
+                        let app2 = app_k.clone();
+                        let err2 = err_k.clone();
+                        gtk4::glib::spawn_future_local(async move {
+                            match editor_save_async(&img, &opts).await {
+                                Ok(path) => {
+                                    eprintln!("printshot: editor saved {}", path.display());
+                                    app2.quit();
+                                }
+                                Err(e) => {
+                                    eprintln!("printshot: editor save failed: {e}");
+                                    *err2.lock().unwrap() = Some(e);
+                                    app2.quit();
+                                }
+                            }
+                        });
                     }
                     Err(e) => {
                         eprintln!("printshot: editor save failed: {e}");
                         *err_k.lock().unwrap() = Some(e);
                         app_k.quit();
                     }
+                }
+                Propagation::Stop
+            }
+            'c' => {
+                persist_config(&cfg_k, &st_k.borrow());
+                if let Err(e) = editor_copy_and_reside(&st_k.borrow(), &app_k) {
+                    eprintln!("printshot: editor copy failed: {e}");
+                    *err_k.lock().unwrap() = Some(e);
+                    app_k.quit();
                 }
                 Propagation::Stop
             }
@@ -1187,8 +1412,9 @@ fn show_editor(
 
 /// One fullscreen selection window per output, each showing that output's
 /// crop of the stitched frame. Drag creates/moves/resizes the selection
-/// (8 handles), arrow keys nudge it (Shift = 10px), Enter confirms
-/// (crops in frame pixels and saves), Esc cancels the whole app.
+/// (8 handles), arrow keys nudge it (Shift = 10px); releasing a valid
+/// drag (or pressing Enter) opens the annotation editor in-place,
+/// Esc cancels the whole app.
 #[cfg(feature = "gui")]
 #[allow(clippy::too_many_arguments)]
 fn show_selection_windows(
@@ -1199,6 +1425,7 @@ fn show_selection_windows(
     out: Option<PathBuf>,
     raw: bool,
     error_cell: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    config: &PrintShotConfig,
 ) {
     use gtk4::prelude::*;
 
@@ -1298,6 +1525,7 @@ fn show_selection_windows(
         let err_e = error_cell.clone();
         let info_e = *info;
         let output_e = state.borrow().output_image.clone();
+        let cfg_e = config.clone();
         drag.connect_drag_end(move |_g, _, _| {
             let mut st = st_e.borrow_mut();
             st.drag = None;
@@ -1327,6 +1555,7 @@ fn show_selection_windows(
                             out_e.clone(),
                             raw,
                             err_e.clone(),
+                            cfg_e.clone(),
                         );
                         return;
                     }
@@ -1362,6 +1591,7 @@ fn show_selection_windows(
         let st_k = state.clone();
         let area_k = area.clone();
         let output_k = state.borrow().output_image.clone();
+        let cfg_k = config.clone();
         let info_k = *info;
         let out_k = out.clone();
         let app_k = app.clone();
@@ -1392,6 +1622,7 @@ fn show_selection_windows(
                                     out_k.clone(),
                                     raw,
                                     err_k.clone(),
+                                    cfg_k.clone(),
                                 );
                             }
                             None => {
@@ -1523,7 +1754,7 @@ fn gdk_monitor_at(window: &gtk4::ApplicationWindow, idx: usize) -> Option<gtk4::
 /// focused app may show the screenshot access dialog (Phase 0 finding).
 /// Selection handles and multi-monitor windows are Phase 1.
 #[cfg(feature = "gui")]
-fn run_overlay_capture(args: FullArgs) -> Result<(), String> {
+fn run_overlay_capture(args: FullArgs, config: &PrintShotConfig) -> Result<(), String> {
     use gtk4::prelude::*;
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
@@ -1543,6 +1774,7 @@ fn run_overlay_capture(args: FullArgs) -> Result<(), String> {
         .application_id("io.github.printshot.PrintShot")
         .build();
 
+    let config_cap = config.clone();
     app.connect_activate(move |app| {
         let picture = gtk4::Picture::new();
         let window = gtk4::ApplicationWindow::builder()
@@ -1587,6 +1819,7 @@ fn run_overlay_capture(args: FullArgs) -> Result<(), String> {
         let app2 = app.clone();
         let error_cell = error_cell.clone();
         let out2 = out.clone();
+        let config2 = config_cap.clone();
         gtk4::glib::spawn_future_local(async move {
             if !delay.is_zero() {
                 gtk4::glib::timeout_future(delay).await;
@@ -1634,7 +1867,10 @@ fn run_overlay_capture(args: FullArgs) -> Result<(), String> {
                         // No monitor geometry (enrichment found none):
                         // preserve the Phase 0 spike behavior.
                         if out2.is_some() || !raw {
-                            if let Err(e) = save_or_stdout(&outcome.frame, &out2, false) {
+                            if let Err(e) = save_or_stdout(
+                                &outcome.frame,
+                                &SaveOpts::new(out2.clone(), false, &config2),
+                            ) {
                                 eprintln!("printshot: gui save failed: {e}");
                                 *error_cell.lock().unwrap() = Some(e);
                                 app2.quit();
@@ -1661,6 +1897,7 @@ fn run_overlay_capture(args: FullArgs) -> Result<(), String> {
                             out2.clone(),
                             raw,
                             error_cell.clone(),
+                            &config2,
                         );
                     }
                 }
@@ -1687,10 +1924,11 @@ fn run_overlay_capture(args: FullArgs) -> Result<(), String> {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    let config = PrintShotConfig::load();
     let result = match cli.command {
-        Command::Full(args) => cmd_full(args),
+        Command::Full(args) => cmd_full(args, &config),
         Command::Probe(args) => cmd_probe(args),
-        Command::Gui(args) => cmd_gui(args),
+        Command::Gui(args) => cmd_gui(args, &config),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

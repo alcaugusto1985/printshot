@@ -96,6 +96,17 @@ matrix runs). Flatpak build + in-sandbox portal capture now validated.
   auto-opens on mouse release, selection remains editable in the
   editor, and the frosted toolbar backdrop renders as intended.
 
+- **Sprint C — export & config** ✅: Copiar button / Ctrl+C copies the
+  annotated crop to the clipboard and keeps the process resident
+  (`app.hold()` guard intentionally forgotten; windows close, app
+  stays alive holding clipboard ownership, relaunches reactivate it).
+  Saving inside Flatpak (no explicit `--out`) goes through the
+  **FileChooser portal**; native builds write directly honoring
+  config `save_dir` and format (PNG/WebP; explicit output extension
+  wins). Minimal config at `$XDG_CONFIG_HOME/printshot/config.toml`
+  (save_dir, format, last_color, last_tool — persisted on save/copy).
+  Flatpak rebuild + live copy/save verification pending.
+
 ## Still pending (go/no-go gate for Phase 1)
 
 - [x] Real **X11 session** run (XFCE/Xorg, 2026-12-24): valid PNG

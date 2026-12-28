@@ -84,6 +84,31 @@ impl RgbaColor {
         Self { r, g, b, a }
     }
 
+    /// Parse "#rrggbb" or "#rrggbbaa" (leading '#' optional).
+    pub fn from_hex(s: &str) -> Option<Self> {
+        let s = s.strip_prefix('#').unwrap_or(s);
+        let parse = |i: usize| u8::from_str_radix(s.get(i..i + 2)?, 16).ok();
+        match s.len() {
+            6 => Some(Self {
+                r: parse(0)?,
+                g: parse(2)?,
+                b: parse(4)?,
+                a: 255,
+            }),
+            8 => Some(Self {
+                r: parse(0)?,
+                g: parse(2)?,
+                b: parse(4)?,
+                a: parse(6)?,
+            }),
+            _ => None,
+        }
+    }
+
+    pub fn to_hex(self) -> String {
+        format!("#{:02x}{:02x}{:02x}", self.r, self.g, self.b)
+    }
+
     fn apply(self, ctx: &cairo::Context) {
         ctx.set_source_rgba(
             self.r as f64 / 255.0,
@@ -622,6 +647,15 @@ mod tests {
             .flat_map(|y| (0..img.width).map(move |x| (x, y)))
             .filter(|&(x, y)| pred(px(img, x, y)))
             .count()
+    }
+
+    #[test]
+    fn hex_color_roundtrip() {
+        let c = RgbaColor::new(0x12, 0xab, 0xff, 255);
+        assert_eq!(c.to_hex(), "#12abff");
+        assert_eq!(RgbaColor::from_hex("#12abff"), Some(c));
+        assert_eq!(RgbaColor::from_hex("12abff80").map(|x| x.a), Some(0x80));
+        assert_eq!(RgbaColor::from_hex("#xyz"), None);
     }
 
     #[test]
