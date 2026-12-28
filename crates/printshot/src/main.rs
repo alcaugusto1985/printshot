@@ -285,6 +285,8 @@ enum Drag {
 #[cfg(feature = "gui")]
 struct SelState {
     surface: gtk4::cairo::ImageSurface,
+    /// This output's crop of the stitched frame (editor base image).
+    output_image: std::rc::Rc<printshot_core::RgbaImage>,
     info: printshot_core::OutputInfo,
     selection: Option<(f64, f64, f64, f64)>,
     drag: Option<Drag>,
@@ -327,28 +329,6 @@ fn rect_from_points(x0: f64, y0: f64, x1: f64, y1: f64, lw: f64, lh: f64) -> (f6
     let r = x0.max(x1).clamp(0.0, lw);
     let b = y0.max(y1).clamp(0.0, lh);
     (x, y, (r - x).max(0.0), (b - y).max(0.0))
-}
-
-#[cfg(feature = "gui")]
-fn crop_for_selection(
-    frame: &Frame,
-    info: &printshot_core::OutputInfo,
-    sel: (f64, f64, f64, f64),
-) -> Result<printshot_core::RgbaImage, String> {
-    let (lx, ly, lw, lh) = (
-        sel.0.round().max(0.0) as u32,
-        sel.1.round().max(0.0) as u32,
-        sel.2.round().max(0.0) as u32,
-        sel.3.round().max(0.0) as u32,
-    );
-    if lw == 0 || lh == 0 {
-        return Err("empty selection".into());
-    }
-    let (x, y, w, h) = info.frame_pixel_rect(lx, ly, lw, lh);
-    let cropped = frame
-        .crop_pixels(x, y, w, h)
-        .map_err(|e| format!("crop {x},{y} {w}x{h}: {e}"))?;
-    Ok(cropped.image)
 }
 
 #[cfg(feature = "gui")]
@@ -402,7 +382,7 @@ fn draw_selection(ctx: &gtk4::cairo::Context, st: &SelState, alloc_w: f64, alloc
         ctx.set_source_rgb(1.0, 1.0, 1.0);
         let _ = ctx.show_text(&text);
     } else {
-        let text = "Arraste para selecionar • Enter: confirmar • Esc: cancelar";
+        let text = "Arraste para selecionar • Solte para editar • Esc: cancelar";
         ctx.set_font_size(20.0);
         if let Ok(ext) = ctx.text_extents(text) {
             let tx = ((lw - ext.width()) / 2.0).max(0.0);
@@ -451,11 +431,27 @@ enum EditorDrag {
     TextPending {
         start: (f64, f64),
     },
+    /// Selection manipulation inside the editor (logical coords).
+    ResizeSel {
+        handle: Handle,
+        orig: (f64, f64, f64, f64),
+    },
+    MoveSel {
+        orig: (f64, f64, f64, f64),
+    },
+    NewSel {
+        start: (f64, f64),
+    },
 }
 
 #[cfg(feature = "gui")]
 struct EditorState {
     history: printshot_core::editor::History,
+    info: printshot_core::OutputInfo,
+    /// Selection in output-logical coordinates; still editable in the
+    /// editor (handles always grabbable, Select tool moves/resizes).
+    /// Export crops the rendered output to this selection.
+    selection: Option<(f64, f64, f64, f64)>,
     tool: Tool,
     color: printshot_core::editor::RgbaColor,
     width: f64,
@@ -466,12 +462,9 @@ struct EditorState {
 }
 
 #[cfg(feature = "gui")]
-fn editor_export(
-    history: &printshot_core::editor::History,
-    out: &Option<PathBuf>,
-    raw: bool,
-) -> Result<PathBuf, String> {
-    let img = history
+fn editor_save(st: &EditorState, out: &Option<PathBuf>, raw: bool) -> Result<PathBuf, String> {
+    let img = st
+        .history
         .document()
         .render_to_rgba()
         .map_err(|e| e.to_string())?;
@@ -479,6 +472,26 @@ fn editor_export(
         image: img,
         outputs: Vec::new(),
         source: "editor".into(),
+    };
+    let frame = if let Some(sel) = st.selection {
+        let (lx, ly, lw, lh) = (
+            sel.0.round().max(0.0) as u32,
+            sel.1.round().max(0.0) as u32,
+            sel.2.round().max(0.0) as u32,
+            sel.3.round().max(0.0) as u32,
+        );
+        if lw == 0 || lh == 0 {
+            return Err("empty selection".into());
+        }
+        let (x, y, w, h) = st.info.frame_pixel_rect(lx, ly, lw, lh);
+        // frame_pixel_rect is in stitched-frame coords; the rendered
+        // document is this output only, so subtract the output offset.
+        let (x, y) = (x - st.info.image_x, y - st.info.image_y);
+        frame
+            .crop_pixels(x, y, w, h)
+            .map_err(|e| format!("crop {x},{y} {w}x{h}: {e}"))?
+    } else {
+        frame
     };
     save_or_stdout(&frame, out, raw)
 }
@@ -538,14 +551,16 @@ fn make_shape(
 }
 
 /// Replace the selection window's content with the annotation editor
-/// for the confirmed crop: fullscreen drawing area (document rendered
-/// in image-pixel coordinates) plus a top toolbar overlay.
+/// over the full output image: the selection stays as an editable
+/// overlay (handles/move/new selection), annotations are drawn in
+/// output-image pixels, and saving crops the rendered output to the
+/// current selection. Toolbar is a top overlay card.
 #[cfg(feature = "gui")]
 #[allow(clippy::too_many_arguments)]
 fn show_editor(
     app: &gtk4::Application,
     window: &gtk4::ApplicationWindow,
-    frame: &Frame,
+    output: &printshot_core::RgbaImage,
     info: &printshot_core::OutputInfo,
     sel: (f64, f64, f64, f64),
     out: Option<PathBuf>,
@@ -555,16 +570,7 @@ fn show_editor(
     use gtk4::prelude::*;
     use printshot_core::editor::{Annotation, Document, History, RgbaColor};
 
-    let crop = match crop_for_selection(frame, info, sel) {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("printshot: editor crop failed: {e}");
-            *error_cell.lock().unwrap() = Some(e);
-            app.quit();
-            return;
-        }
-    };
-    let document = match Document::new(crop) {
+    let document = match Document::new(output.clone()) {
         Ok(d) => d,
         Err(e) => {
             eprintln!("printshot: editor init failed: {e}");
@@ -576,6 +582,8 @@ fn show_editor(
 
     let state = std::rc::Rc::new(std::cell::RefCell::new(EditorState {
         history: History::new(document),
+        info: *info,
+        selection: Some(sel),
         tool: Tool::Arrow,
         color: RgbaColor::RED,
         width: 3.0,
@@ -586,7 +594,12 @@ fn show_editor(
     }));
 
     let area = gtk4::DrawingArea::new();
+    // Toolbar widget (created below); its allocation tells the draw
+    // func which rectangle to frost-blur behind the card.
+    let toolbar_ref: std::rc::Rc<std::cell::RefCell<Option<gtk4::Box>>> =
+        std::rc::Rc::new(std::cell::RefCell::new(None));
     let st_draw = state.clone();
+    let toolbar_draw = toolbar_ref.clone();
     area.set_draw_func(move |_a, ctx, w, h| {
         let st = st_draw.borrow();
         let base = st.history.document().base();
@@ -598,6 +611,86 @@ fn show_editor(
         st.history.document().render(ctx);
         if let Some(p) = &st.preview {
             printshot_core::editor::render_annotation(ctx, p);
+        }
+        // Editable selection overlay (logical coords -> image px here,
+        // since ctx is currently scaled into image-pixel space).
+        if let Some(sel) = st.selection {
+            let (lw, lh) = (st.info.logical_width as f64, st.info.logical_height as f64);
+            if lw > 0.0 && lh > 0.0 {
+                let (ix, iy, iw, ih) = (
+                    sel.0 * bw / lw,
+                    sel.1 * bh / lh,
+                    sel.2 * bw / lw,
+                    sel.3 * bh / lh,
+                );
+                let _ = ctx.save();
+                ctx.rectangle(0.0, 0.0, bw, bh);
+                ctx.rectangle(ix, iy, iw, ih);
+                ctx.set_fill_rule(gtk4::cairo::FillRule::EvenOdd);
+                ctx.set_source_rgba(0.0, 0.0, 0.0, 0.45);
+                let _ = ctx.fill();
+                let _ = ctx.restore();
+                let line_w = 2.0 * bw / w as f64;
+                ctx.set_line_width(line_w);
+                ctx.set_source_rgb(1.0, 1.0, 1.0);
+                ctx.rectangle(ix, iy, iw, ih);
+                let _ = ctx.stroke();
+                let hs = 10.0 * bw / w as f64;
+                for (_, hx, hy) in handle_points(sel) {
+                    let (px, py) = (hx * bw / lw, hy * bh / lh);
+                    ctx.rectangle(px - hs / 2.0, py - hs / 2.0, hs, hs);
+                    ctx.set_source_rgb(1.0, 1.0, 1.0);
+                    let _ = ctx.fill();
+                    ctx.set_source_rgb(0.0, 0.0, 0.0);
+                    ctx.rectangle(px - hs / 2.0, py - hs / 2.0, hs, hs);
+                    let _ = ctx.stroke();
+                }
+            }
+        }
+        // Frosted backdrop behind the toolbar card: downscale the
+        // rendered document region behind the toolbar and paint it
+        // back upscaled (bilinear) — a cheap box/Gaussian-style blur.
+        // The card's translucent CSS background then composites over
+        // it. (GTK has no compositor backdrop blur to rely on.)
+        let trect = toolbar_draw
+            .borrow()
+            .as_ref()
+            .map(|tb| tb.allocation())
+            .filter(|a| a.width() > 0 && a.height() > 0);
+        let (tx, ty, tw, th) = match trect {
+            Some(a) => (
+                a.x() as f64,
+                a.y() as f64,
+                a.width() as f64,
+                a.height() as f64,
+            ),
+            None => (w as f64 * 0.1, 10.0, w as f64 * 0.8, 68.0),
+        };
+        let (rx, ry, rw, rh) = (
+            tx * bw / w as f64,
+            ty * bh / h as f64,
+            tw * bw / w as f64,
+            th * bh / h as f64,
+        );
+        let sd = 0.18;
+        let temp_w = ((rw * sd) as i32).max(1);
+        let temp_h = ((rh * sd) as i32).max(1);
+        if let Ok(temp) =
+            gtk4::cairo::ImageSurface::create(gtk4::cairo::Format::ARgb32, temp_w, temp_h)
+        {
+            if let Ok(tctx) = gtk4::cairo::Context::new(&temp) {
+                tctx.scale(sd, sd);
+                tctx.translate(-rx, -ry);
+                st.history.document().render(&tctx);
+                let _ = ctx.save();
+                ctx.rectangle(rx, ry, rw, rh);
+                ctx.clip();
+                ctx.translate(rx, ry);
+                ctx.scale(1.0 / sd, 1.0 / sd);
+                let _ = ctx.set_source_surface(&temp, 0.0, 0.0);
+                let _ = ctx.paint();
+                let _ = ctx.restore();
+            }
         }
     });
 
@@ -655,6 +748,19 @@ fn show_editor(
             x * bw / alloc.width().max(1) as f64,
             y * bh / alloc.height().max(1) as f64,
         );
+        // Selection handles always win, regardless of the active tool.
+        let (lw, lh) = (st.info.logical_width as f64, st.info.logical_height as f64);
+        let logical = (
+            x * lw / alloc.width().max(1) as f64,
+            y * lh / alloc.height().max(1) as f64,
+        );
+        if let Some(sel) = st.selection {
+            let tol = 12.0 * lw / alloc.width().max(1) as f64;
+            if let Some(handle) = hit_handle(sel, logical.0, logical.1, tol) {
+                st.drag = Some(EditorDrag::ResizeSel { handle, orig: sel });
+                return;
+            }
+        }
         match st.tool {
             Tool::Text => st.drag = Some(EditorDrag::TextPending { start: img }),
             Tool::Freehand => {
@@ -675,12 +781,24 @@ fn show_editor(
                         break;
                     }
                 }
-                st.drag = found.map(|id| EditorDrag::MoveObj {
-                    id,
-                    start: img,
-                    last_delta: (0.0, 0.0),
-                    total_delta: (0.0, 0.0),
-                });
+                if let Some(id) = found {
+                    st.drag = Some(EditorDrag::MoveObj {
+                        id,
+                        start: img,
+                        last_delta: (0.0, 0.0),
+                        total_delta: (0.0, 0.0),
+                    });
+                } else if st
+                    .selection
+                    .is_some_and(|sel| inside(sel, logical.0, logical.1))
+                {
+                    st.drag = Some(EditorDrag::MoveSel {
+                        orig: st.selection.unwrap(),
+                    });
+                } else {
+                    st.drag = Some(EditorDrag::NewSel { start: logical });
+                    st.selection = Some((logical.0, logical.1, 0.0, 0.0));
+                }
             }
             _ => {
                 st.drag = Some(EditorDrag::Shape {
@@ -700,6 +818,11 @@ fn show_editor(
         let (ddx, ddy) = (
             dx * bw / alloc.width().max(1) as f64,
             dy * bh / alloc.height().max(1) as f64,
+        );
+        let (lw, lh) = (st.info.logical_width as f64, st.info.logical_height as f64);
+        let (ldx, ldy) = (
+            dx * lw / alloc.width().max(1) as f64,
+            dy * lh / alloc.height().max(1) as f64,
         );
         match st.drag {
             Some(EditorDrag::Shape { start, .. }) => {
@@ -733,6 +856,24 @@ fn show_editor(
                     *last_delta = (ddx, ddy);
                     *total_delta = (ddx, ddy);
                 }
+            }
+            Some(EditorDrag::ResizeSel { handle, orig }) => {
+                st.selection = Some(resize_rect(orig, handle, ldx, ldy, lw, lh));
+            }
+            Some(EditorDrag::MoveSel { orig }) => {
+                let nx = (orig.0 + ldx).clamp(0.0, (lw - orig.2).max(0.0));
+                let ny = (orig.1 + ldy).clamp(0.0, (lh - orig.3).max(0.0));
+                st.selection = Some((nx, ny, orig.2, orig.3));
+            }
+            Some(EditorDrag::NewSel { start }) => {
+                st.selection = Some(rect_from_points(
+                    start.0,
+                    start.1,
+                    start.0 + ldx,
+                    start.1 + ldy,
+                    lw,
+                    lh,
+                ));
             }
             _ => {}
         }
@@ -779,6 +920,16 @@ fn show_editor(
             }) => {
                 st.history.record_move(id, total_delta.0, total_delta.1);
             }
+            Some(EditorDrag::ResizeSel { .. }) | Some(EditorDrag::MoveSel { .. }) => {
+                // Selection already mutated live during update.
+            }
+            Some(EditorDrag::NewSel { .. }) => {
+                if let Some((_, _, w, h)) = st.selection {
+                    if w < 2.0 || h < 2.0 {
+                        st.selection = None;
+                    }
+                }
+            }
             Some(EditorDrag::TextPending { start }) => {
                 st.text_pos = Some(start);
                 drop(st);
@@ -795,7 +946,7 @@ fn show_editor(
     // --- Toolbar overlay ---
     let css = gtk4::CssProvider::new();
     css.load_from_data(
-        ".toolbar-card { background: rgba(28,28,32,0.88); border-radius: 14px; padding: 6px; \
+        ".toolbar-card { background: rgba(28,28,32,0.66); backdrop-filter: blur(14px) saturate(160%); border-radius: 14px; padding: 6px; \
          border: 1px solid rgba(255,255,255,0.14); box-shadow: 0 6px 24px rgba(0,0,0,0.45); } \
          .toolbar-card button { border-radius: 9px; padding: 5px 9px; color: #f2f2f2; \
          background: transparent; border: none; } \
@@ -821,6 +972,7 @@ fn show_editor(
     toolbar.set_margin_top(10);
     toolbar.set_margin_start(8);
     toolbar.set_margin_end(8);
+    *toolbar_ref.borrow_mut() = Some(toolbar.clone());
 
     let mut first_toggle: Option<gtk4::ToggleButton> = None;
     for (tool, label, tip) in [
@@ -962,19 +1114,17 @@ fn show_editor(
     let out_s = out.clone();
     let app_s = app.clone();
     let err_s = error_cell.clone();
-    save_btn.connect_clicked(
-        move |_| match editor_export(&st_s.borrow().history, &out_s, raw) {
-            Ok(path) => {
-                eprintln!("printshot: editor saved {}", path.display());
-                app_s.quit();
-            }
-            Err(e) => {
-                eprintln!("printshot: editor save failed: {e}");
-                *err_s.lock().unwrap() = Some(e);
-                app_s.quit();
-            }
-        },
-    );
+    save_btn.connect_clicked(move |_| match editor_save(&st_s.borrow(), &out_s, raw) {
+        Ok(path) => {
+            eprintln!("printshot: editor saved {}", path.display());
+            app_s.quit();
+        }
+        Err(e) => {
+            eprintln!("printshot: editor save failed: {e}");
+            *err_s.lock().unwrap() = Some(e);
+            app_s.quit();
+        }
+    });
     toolbar.append(&save_btn);
 
     // --- Editor keyboard shortcuts: Ctrl+S save, Ctrl+Z/Y undo/redo ---
@@ -994,7 +1144,7 @@ fn show_editor(
         };
         match ch {
             's' => {
-                match editor_export(&st_k.borrow().history, &out_k, raw) {
+                match editor_save(&st_k.borrow(), &out_k, raw) {
                     Ok(path) => {
                         eprintln!("printshot: editor saved {}", path.display());
                         app_k.quit();
@@ -1074,6 +1224,7 @@ fn show_selection_windows(
         };
         let state = std::rc::Rc::new(std::cell::RefCell::new(SelState {
             surface,
+            output_image: std::rc::Rc::new(crop),
             info: *info,
             selection: None,
             drag: None,
@@ -1142,12 +1293,46 @@ fn show_selection_windows(
         });
         let st_e = state.clone();
         let area_e = area.clone();
+        let app_e = app.clone();
+        let out_e = out.clone();
+        let err_e = error_cell.clone();
+        let info_e = *info;
+        let output_e = state.borrow().output_image.clone();
         drag.connect_drag_end(move |_g, _, _| {
             let mut st = st_e.borrow_mut();
             st.drag = None;
             if let Some((_, _, w, h)) = st.selection {
                 if w < 2.0 || h < 2.0 {
                     st.selection = None;
+                }
+            }
+            // Auto-open the editor as soon as a valid selection is
+            // released (Enter remains as an alternative opener). The
+            // selection stays editable inside the editor.
+            let valid_sel = st.selection.filter(|s| s.2 >= 2.0 && s.3 >= 2.0);
+            if let Some(sel) = valid_sel {
+                st.editing = true;
+                drop(st);
+                match area_e
+                    .root()
+                    .and_then(|w| w.downcast::<gtk4::ApplicationWindow>().ok())
+                {
+                    Some(win) => {
+                        show_editor(
+                            &app_e,
+                            &win,
+                            &output_e,
+                            &info_e,
+                            sel,
+                            out_e.clone(),
+                            raw,
+                            err_e.clone(),
+                        );
+                        return;
+                    }
+                    None => {
+                        eprintln!("printshot: gui: no root window for editor");
+                    }
                 }
             }
             area_e.queue_draw();
@@ -1176,7 +1361,7 @@ fn show_selection_windows(
         let keys2 = gtk4::EventControllerKey::new();
         let st_k = state.clone();
         let area_k = area.clone();
-        let frame_k = frame.clone();
+        let output_k = state.borrow().output_image.clone();
         let info_k = *info;
         let out_k = out.clone();
         let app_k = app.clone();
@@ -1201,7 +1386,7 @@ fn show_selection_windows(
                                 show_editor(
                                     &app_k,
                                     &win,
-                                    &frame_k,
+                                    &output_k,
                                     &info_k,
                                     sel,
                                     out_k.clone(),

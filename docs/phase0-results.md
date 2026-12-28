@@ -82,6 +82,17 @@ matrix runs). Flatpak build + in-sandbox portal capture now validated.
   selected-palette ring, accent Save button, tooltips) and all
   user-visible editor/selection strings in pt-BR. Full i18n
   infrastructure (gettext/locale) deferred to the final polish phase.
+  Toolbar backdrop is frosted with a real downscale-blur of the
+  rendered document behind the card (GTK exposes no compositor
+  backdrop blur; the CSS `backdrop-filter` is included as a
+  progressive enhancement only).
+- **Sprint B — auto-open editor + editable selection** ✅: releasing
+  the mouse after a drag auto-opens the editor (Enter still works).
+  The editor now works over the full output image with the selection
+  as an editable overlay — handles always grabbable, Select tool
+  moves the selection or objects, drawing tools annotate in output
+  pixels, and Save crops the rendered output to the current
+  selection. Needs live manual confirmation of the gesture flow.
 
 ## Still pending (go/no-go gate for Phase 1)
 
