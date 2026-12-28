@@ -108,6 +108,23 @@ matrix runs). Flatpak build + in-sandbox portal capture now validated.
   Flatpak rebuilt successfully; **live copy/save verification approved
   2026-12-28** (Copiar with resident clipboard and Salvar via portal).
 
+## Planned Phase 2 scope (locked 2026-12-28)
+
+In order, nothing pulled forward into Phase 1:
+
+1. Live fractional-scaling verification (125%/150%) — Sprint A acceptance.
+2. Compatibility matrix: Fedora (GNOME) + KDE Plasma (VM smoke, bare
+   metal for final acceptance).
+3. System tray + autostart resident mode, including the
+   **GlobalShortcuts portal** (`org.freedesktop.portal.GlobalShortcuts`)
+   so a system-wide activation shortcut (e.g. Ctrl+Shift+S, enabled by
+   the user in DE settings) launches capture — Wayland has no other
+   legitimate global-key mechanism for apps.
+4. wlroots screencopy backend (Hyprland/Sway/river).
+5. Redact tool (blur/pixelate region).
+6. AppImage + native packages (.deb/.rpm/Arch) and Flathub submission
+   after final name/AppID decision.
+
 ## Still pending (go/no-go gate for Phase 1)
 
 - [x] Real **X11 session** run (XFCE/Xorg, 2026-12-24): valid PNG
