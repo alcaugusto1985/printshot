@@ -105,7 +105,8 @@ matrix runs). Flatpak build + in-sandbox portal capture now validated.
   config `save_dir` and format (PNG/WebP; explicit output extension
   wins). Minimal config at `$XDG_CONFIG_HOME/printshot/config.toml`
   (save_dir, format, last_color, last_tool — persisted on save/copy).
-  Flatpak rebuild + live copy/save verification pending.
+  Flatpak rebuilt successfully; **live copy/save verification approved
+  2026-12-28** (Copiar with resident clipboard and Salvar via portal).
 
 ## Still pending (go/no-go gate for Phase 1)
 
