@@ -77,6 +77,11 @@ matrix runs). Flatpak build + in-sandbox portal capture now validated.
   entry with size spin). Smoke-verified startup (selection windows
   intact, no panics); **live manual verification pending** (draw each
   tool, move an object, undo/redo, text entry, save annotated PNG).
+- **Sprint B — editor visual + pt-BR strings** ✅: floating translucent
+  rounded toolbar card (grouped separators, checked-tool accent,
+  selected-palette ring, accent Save button, tooltips) and all
+  user-visible editor/selection strings in pt-BR. Full i18n
+  infrastructure (gettext/locale) deferred to the final polish phase.
 
 ## Still pending (go/no-go gate for Phase 1)
 

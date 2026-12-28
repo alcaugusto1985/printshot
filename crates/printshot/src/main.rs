@@ -402,7 +402,7 @@ fn draw_selection(ctx: &gtk4::cairo::Context, st: &SelState, alloc_w: f64, alloc
         ctx.set_source_rgb(1.0, 1.0, 1.0);
         let _ = ctx.show_text(&text);
     } else {
-        let text = "Drag to select an area • Enter: save • Esc: cancel";
+        let text = "Arraste para selecionar • Enter: confirmar • Esc: cancelar";
         ctx.set_font_size(20.0);
         if let Ok(ext) = ctx.text_extents(text) {
             let tx = ((lw - ext.width()) / 2.0).max(0.0);
@@ -605,12 +605,13 @@ fn show_editor(
     let popover = gtk4::Popover::new();
     let pop_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
     let entry = gtk4::Entry::new();
-    entry.set_placeholder_text(Some("Annotation text"));
+    entry.set_placeholder_text(Some("Texto da anotação"));
     let size_spin = gtk4::SpinButton::new(
         Some(&gtk4::Adjustment::new(28.0, 8.0, 96.0, 1.0, 4.0, 4.0)),
         0.0,
         0,
     );
+    size_spin.set_tooltip_text(Some("Tamanho da fonte"));
     pop_box.append(&entry);
     pop_box.append(&size_spin);
     popover.set_child(Some(&pop_box));
@@ -792,24 +793,55 @@ fn show_editor(
     area.add_controller(drag);
 
     // --- Toolbar overlay ---
+    let css = gtk4::CssProvider::new();
+    css.load_from_data(
+        ".toolbar-card { background: rgba(28,28,32,0.88); border-radius: 14px; padding: 6px; \
+         border: 1px solid rgba(255,255,255,0.14); box-shadow: 0 6px 24px rgba(0,0,0,0.45); } \
+         .toolbar-card button { border-radius: 9px; padding: 5px 9px; color: #f2f2f2; \
+         background: transparent; border: none; } \
+         .toolbar-card button:hover { background: rgba(255,255,255,0.12); } \
+         .toolbar-card button:checked { background: #3584e4; color: #ffffff; } \
+         .toolbar-card button.palette-btn { padding: 3px; border-radius: 999px; } \
+         .toolbar-card button.palette-btn.selected { box-shadow: inset 0 0 0 2px #ffffff; } \
+         .toolbar-card button.save-btn { background: #3584e4; color: #ffffff; font-weight: bold; } \
+         .toolbar-card button.save-btn:hover { background: #4a90e8; } \
+         .toolbar-card checkbutton { color: #f2f2f2; } \
+         .toolbar-card separator { background: rgba(255,255,255,0.18); margin: 4px 2px; }",
+    );
+    gtk4::style_context_add_provider_for_display(
+        &gtk4::prelude::WidgetExt::display(window),
+        &css,
+        gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION,
+    );
+
     let toolbar = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    toolbar.add_css_class("toolbar-card");
     toolbar.set_halign(gtk4::Align::Center);
     toolbar.set_valign(gtk4::Align::Start);
-    toolbar.set_margin_top(8);
+    toolbar.set_margin_top(10);
     toolbar.set_margin_start(8);
     toolbar.set_margin_end(8);
 
     let mut first_toggle: Option<gtk4::ToggleButton> = None;
-    for (tool, label) in [
-        (Tool::Select, "Select"),
-        (Tool::Arrow, "Arrow"),
-        (Tool::Rect, "Rect"),
-        (Tool::Line, "Line"),
-        (Tool::Highlight, "Highlight"),
-        (Tool::Freehand, "Draw"),
-        (Tool::Text, "Text"),
+    for (tool, label, tip) in [
+        (Tool::Select, "Selecionar", "Mover objetos existentes"),
+        (Tool::Arrow, "Seta", "Desenhar uma seta"),
+        (
+            Tool::Rect,
+            "Retângulo",
+            "Desenhar um retângulo (bordas + preenchimento opcional)",
+        ),
+        (Tool::Line, "Linha", "Desenhar uma linha reta"),
+        (
+            Tool::Highlight,
+            "Marca-texto",
+            "Destacar uma área com cor translúcida",
+        ),
+        (Tool::Freehand, "Desenhar", "Desenho à mão livre"),
+        (Tool::Text, "Texto", "Inserir texto livre"),
     ] {
         let b = gtk4::ToggleButton::with_label(label);
+        b.set_tooltip_text(Some(tip));
         match &first_toggle {
             Some(first) => b.set_group(Some(first)),
             None => {
@@ -826,7 +858,8 @@ fn show_editor(
         toolbar.append(&b);
     }
 
-    for c in [
+    toolbar.append(&gtk4::Separator::new(gtk4::Orientation::Vertical));
+    let palette_colors = [
         RgbaColor::RED,
         RgbaColor::new(255, 128, 0, 255),
         RgbaColor::YELLOW,
@@ -834,23 +867,41 @@ fn show_editor(
         RgbaColor::BLUE,
         RgbaColor::WHITE,
         RgbaColor::BLACK,
-    ] {
+    ];
+    let mut palette_btns: Vec<gtk4::Button> = Vec::new();
+    for (idx, c) in palette_colors.iter().enumerate() {
         let b = gtk4::Button::new();
+        b.add_css_class("palette-btn");
+        if idx == 0 {
+            b.add_css_class("selected");
+        }
         let lab = gtk4::Label::new(None);
         lab.set_markup(&format!(
             "<span size='x-large' foreground='#{:02x}{:02x}{:02x}'>●</span>",
             c.r, c.g, c.b
         ));
         b.set_child(Some(&lab));
+        palette_btns.push(b);
+    }
+    for (b, c) in palette_btns.iter().zip(palette_colors.iter()) {
         let st_c = state.clone();
+        let all = palette_btns.clone();
+        let this = b.clone();
+        let col = *c;
         b.connect_clicked(move |_| {
-            st_c.borrow_mut().color = c;
+            st_c.borrow_mut().color = col;
+            for pb in &all {
+                pb.remove_css_class("selected");
+            }
+            this.add_css_class("selected");
         });
-        toolbar.append(&b);
+        toolbar.append(b);
     }
 
     let color_btn = gtk4::ColorButton::with_rgba(&gtk4::gdk::RGBA::new(1.0, 0.0, 0.0, 1.0));
+    color_btn.set_tooltip_text(Some("Cor personalizada"));
     let st_cb = state.clone();
+    let palette_clear = palette_btns.clone();
     color_btn.connect_color_set(move |btn| {
         let rgba = btn.rgba();
         st_cb.borrow_mut().color = RgbaColor::new(
@@ -859,10 +910,15 @@ fn show_editor(
             (rgba.blue() * 255.0).round() as u8,
             (rgba.alpha() * 255.0).round() as u8,
         );
+        for pb in &palette_clear {
+            pb.remove_css_class("selected");
+        }
     });
     toolbar.append(&color_btn);
+    toolbar.append(&gtk4::Separator::new(gtk4::Orientation::Vertical));
 
     let scale = gtk4::Scale::with_range(gtk4::Orientation::Horizontal, 1.0, 20.0, 1.0);
+    scale.set_tooltip_text(Some("Espessura do traço"));
     scale.set_value(3.0);
     scale.set_size_request(120, -1);
     let st_w = state.clone();
@@ -871,14 +927,17 @@ fn show_editor(
     });
     toolbar.append(&scale);
 
-    let fill_btn = gtk4::CheckButton::with_label("Fill");
+    let fill_btn = gtk4::CheckButton::with_label("Preenchimento");
+    fill_btn.set_tooltip_text(Some("Preencher retângulos com a cor selecionada"));
     let st_f = state.clone();
     fill_btn.connect_toggled(move |btn| {
         st_f.borrow_mut().fill = btn.is_active();
     });
     toolbar.append(&fill_btn);
 
-    let undo_btn = gtk4::Button::with_label("Undo");
+    toolbar.append(&gtk4::Separator::new(gtk4::Orientation::Vertical));
+    let undo_btn = gtk4::Button::with_label("Desfazer");
+    undo_btn.set_tooltip_text(Some("Desfazer (Ctrl+Z)"));
     let st_undo = state.clone();
     let area_u2 = area.clone();
     undo_btn.connect_clicked(move |_| {
@@ -886,7 +945,8 @@ fn show_editor(
         area_u2.queue_draw();
     });
     toolbar.append(&undo_btn);
-    let redo_btn = gtk4::Button::with_label("Redo");
+    let redo_btn = gtk4::Button::with_label("Refazer");
+    redo_btn.set_tooltip_text(Some("Refazer (Ctrl+Shift+Z)"));
     let st_redo = state.clone();
     let area_r = area.clone();
     redo_btn.connect_clicked(move |_| {
@@ -895,7 +955,9 @@ fn show_editor(
     });
     toolbar.append(&redo_btn);
 
-    let save_btn = gtk4::Button::with_label("Save");
+    let save_btn = gtk4::Button::with_label("Salvar");
+    save_btn.add_css_class("save-btn");
+    save_btn.set_tooltip_text(Some("Salvar imagem anotada (Ctrl+S)"));
     let st_s = state.clone();
     let out_s = out.clone();
     let app_s = app.clone();
