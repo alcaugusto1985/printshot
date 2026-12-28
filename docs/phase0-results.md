@@ -64,6 +64,13 @@ matrix runs). Flatpak build + in-sandbox portal capture now validated.
   can be selected independently per monitor. Still pending: the
   125/150% scaling runs.
 
+- **Sprint B — editor core foundation** ✅: `printshot-core::editor`
+  with `Document` (immutable base + vector `Annotation`s: arrow, rect
+  w/ optional fill, line, highlight, freehand, text), Cairo rendering
+  shared by interactive/export paths, `History` undo/redo, and PNG
+  export. Editor UI (tools/palette/text entry on the selection
+  windows) is the next chunk.
+
 ## Still pending (go/no-go gate for Phase 1)
 
 - [x] Real **X11 session** run (XFCE/Xorg, 2026-12-24): valid PNG

@@ -327,34 +327,6 @@ fn rect_from_points(x0: f64, y0: f64, x1: f64, y1: f64, lw: f64, lh: f64) -> (f6
 }
 
 #[cfg(feature = "gui")]
-fn rgba_to_cairo_surface(img: &printshot_core::RgbaImage) -> gtk4::cairo::ImageSurface {
-    let mut surf = gtk4::cairo::ImageSurface::create(
-        gtk4::cairo::Format::ARgb32,
-        img.width as i32,
-        img.height as i32,
-    )
-    .expect("cairo surface");
-    {
-        let stride = surf.stride();
-        let mut data = surf.data().expect("cairo image data");
-        for row in 0..img.height as usize {
-            for col in 0..img.width as usize {
-                let src = (row * img.width as usize + col) * 4;
-                let dst = row * stride as usize + col * 4;
-                // Cairo ARGB32 on little-endian is B,G,R,A in memory;
-                // source pixels are opaque, so no premultiplication math.
-                data[dst] = img.data[src + 2];
-                data[dst + 1] = img.data[src + 1];
-                data[dst + 2] = img.data[src];
-                data[dst + 3] = 255;
-            }
-        }
-    }
-    surf.mark_dirty();
-    surf
-}
-
-#[cfg(feature = "gui")]
 fn confirm_selection(
     frame: &Frame,
     info: &printshot_core::OutputInfo,
@@ -473,8 +445,15 @@ fn show_selection_windows(
                 continue;
             }
         };
+        let surface = match printshot_core::editor::rgba_to_cairo_surface(&crop) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("printshot: gui skip output {i}: surface failed: {e}");
+                continue;
+            }
+        };
         let state = std::rc::Rc::new(std::cell::RefCell::new(SelState {
-            surface: rgba_to_cairo_surface(&crop),
+            surface,
             info: *info,
             selection: None,
             drag: None,

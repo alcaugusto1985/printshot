@@ -10,6 +10,8 @@ use std::path::Path;
 
 use thiserror::Error;
 
+pub mod editor;
+
 #[derive(Debug, Error)]
 pub enum CoreError {
     #[error("invalid image buffer: {0}")]

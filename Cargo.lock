@@ -882,6 +882,7 @@ dependencies = [
 name = "printshot-core"
 version = "0.0.1"
 dependencies = [
+ "cairo-rs",
  "image",
  "thiserror",
 ]
