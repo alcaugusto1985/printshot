@@ -1,5 +1,8 @@
 # PrintShot
 
+[![CI](https://github.com/alcaugusto1985/printshot/actions/workflows/ci.yml/badge.svg)](https://github.com/alcaugusto1985/printshot/actions/workflows/ci.yml)
+[![Flatpak build](https://github.com/alcaugusto1985/printshot/actions/workflows/flatpak.yml/badge.svg)](https://github.com/alcaugusto1985/printshot/actions/workflows/flatpak.yml)
+
 Screenshot and annotation tool for Linux (X11 + Wayland), inspired by the
 annotation speed of Flameshot and the capture flow of KDE Spectacle.
 Rust + GTK4, Flatpak-first distribution, GPL-3.0-or-later.
