@@ -67,6 +67,8 @@ impl X11Backend {
                 logical_width: w,
                 logical_height: h,
                 scale: 1.0,
+                image_x: 0,
+                image_y: 0,
                 image_width: w,
                 image_height: h,
             }],

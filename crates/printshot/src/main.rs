@@ -251,6 +251,477 @@ fn gdk_monitors(window: &gtk4::ApplicationWindow) -> Vec<printshot_core::Monitor
     out
 }
 
+// ---- Selection windows (Sprint A) ----
+
+#[cfg(feature = "gui")]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Handle {
+    NW,
+    N,
+    NE,
+    E,
+    SE,
+    S,
+    SW,
+    W,
+}
+
+#[cfg(feature = "gui")]
+#[allow(dead_code)] // `start` kept for symmetry with drag begin state
+#[derive(Clone, Copy, Debug)]
+enum Drag {
+    New(f64, f64),
+    Move {
+        start: (f64, f64),
+        orig: (f64, f64, f64, f64),
+    },
+    Resize {
+        handle: Handle,
+        start: (f64, f64),
+        orig: (f64, f64, f64, f64),
+    },
+}
+
+#[cfg(feature = "gui")]
+struct SelState {
+    surface: gtk4::cairo::ImageSurface,
+    info: printshot_core::OutputInfo,
+    selection: Option<(f64, f64, f64, f64)>,
+    drag: Option<Drag>,
+}
+
+#[cfg(feature = "gui")]
+fn handle_points(sel: (f64, f64, f64, f64)) -> [(Handle, f64, f64); 8] {
+    let (x, y, w, h) = sel;
+    let (r, b) = (x + w, y + h);
+    let (cx, cy) = (x + w / 2.0, y + h / 2.0);
+    [
+        (Handle::NW, x, y),
+        (Handle::N, cx, y),
+        (Handle::NE, r, y),
+        (Handle::E, r, cy),
+        (Handle::SE, r, b),
+        (Handle::S, cx, b),
+        (Handle::SW, x, b),
+        (Handle::W, x, cy),
+    ]
+}
+
+#[cfg(feature = "gui")]
+fn hit_handle(sel: (f64, f64, f64, f64), x: f64, y: f64, tol: f64) -> Option<Handle> {
+    for (h, hx, hy) in handle_points(sel) {
+        if (x - hx).abs() <= tol && (y - hy).abs() <= tol {
+            return Some(h);
+        }
+    }
+    None
+}
+
+#[cfg(feature = "gui")]
+fn rect_from_points(x0: f64, y0: f64, x1: f64, y1: f64, lw: f64, lh: f64) -> (f64, f64, f64, f64) {
+    let x = x0.min(x1).clamp(0.0, lw);
+    let y = y0.min(y1).clamp(0.0, lh);
+    let r = x0.max(x1).clamp(0.0, lw);
+    let b = y0.max(y1).clamp(0.0, lh);
+    (x, y, (r - x).max(0.0), (b - y).max(0.0))
+}
+
+#[cfg(feature = "gui")]
+fn rgba_to_cairo_surface(img: &printshot_core::RgbaImage) -> gtk4::cairo::ImageSurface {
+    let mut surf = gtk4::cairo::ImageSurface::create(
+        gtk4::cairo::Format::ARgb32,
+        img.width as i32,
+        img.height as i32,
+    )
+    .expect("cairo surface");
+    {
+        let stride = surf.stride();
+        let mut data = surf.data().expect("cairo image data");
+        for row in 0..img.height as usize {
+            for col in 0..img.width as usize {
+                let src = (row * img.width as usize + col) * 4;
+                let dst = row * stride as usize + col * 4;
+                // Cairo ARGB32 on little-endian is B,G,R,A in memory;
+                // source pixels are opaque, so no premultiplication math.
+                data[dst] = img.data[src + 2];
+                data[dst + 1] = img.data[src + 1];
+                data[dst + 2] = img.data[src];
+                data[dst + 3] = 255;
+            }
+        }
+    }
+    surf.mark_dirty();
+    surf
+}
+
+#[cfg(feature = "gui")]
+fn confirm_selection(
+    frame: &Frame,
+    info: &printshot_core::OutputInfo,
+    sel: (f64, f64, f64, f64),
+    out: &Option<PathBuf>,
+    raw: bool,
+) -> Result<PathBuf, String> {
+    let (lx, ly, lw, lh) = (
+        sel.0.round().max(0.0) as u32,
+        sel.1.round().max(0.0) as u32,
+        sel.2.round().max(0.0) as u32,
+        sel.3.round().max(0.0) as u32,
+    );
+    if lw == 0 || lh == 0 {
+        return Err("empty selection".into());
+    }
+    let (x, y, w, h) = info.frame_pixel_rect(lx, ly, lw, lh);
+    let crop = frame
+        .crop_pixels(x, y, w, h)
+        .map_err(|e| format!("crop {x},{y} {w}x{h}: {e}"))?;
+    save_or_stdout(&crop, out, raw)
+}
+
+#[cfg(feature = "gui")]
+fn draw_selection(ctx: &gtk4::cairo::Context, st: &SelState, alloc_w: f64, alloc_h: f64) {
+    let lw = st.info.logical_width as f64;
+    let lh = st.info.logical_height as f64;
+    if lw <= 0.0 || lh <= 0.0 || alloc_w <= 0.0 || alloc_h <= 0.0 {
+        return;
+    }
+    ctx.scale(alloc_w / lw, alloc_h / lh);
+    let _ = ctx.set_source_surface(&st.surface, 0.0, 0.0);
+    let _ = ctx.paint();
+    ctx.select_font_face(
+        "Sans",
+        gtk4::cairo::FontSlant::Normal,
+        gtk4::cairo::FontWeight::Normal,
+    );
+    if let Some((x, y, w, h)) = st.selection {
+        // Dim everything outside the selection, then repaint inside.
+        ctx.set_source_rgba(0.0, 0.0, 0.0, 0.55);
+        let _ = ctx.paint();
+        let _ = ctx.save();
+        ctx.rectangle(x, y, w, h);
+        let _ = ctx.clip();
+        let _ = ctx.set_source_surface(&st.surface, 0.0, 0.0);
+        let _ = ctx.paint();
+        let _ = ctx.restore();
+        // Border.
+        ctx.set_line_width(2.0);
+        ctx.set_source_rgb(1.0, 1.0, 1.0);
+        ctx.rectangle(x, y, w, h);
+        let _ = ctx.stroke();
+        // Handles.
+        for (_, hx, hy) in handle_points((x, y, w, h)) {
+            let s = 6.0;
+            ctx.rectangle(hx - s / 2.0, hy - s / 2.0, s, s);
+            ctx.set_source_rgb(1.0, 1.0, 1.0);
+            let _ = ctx.fill();
+            ctx.set_source_rgb(0.0, 0.0, 0.0);
+            ctx.rectangle(hx - s / 2.0, hy - s / 2.0, s, s);
+            let _ = ctx.stroke();
+        }
+        // Size label (logical pixels), above the selection when possible.
+        let text = format!("{}×{}", w.round() as i32, h.round() as i32);
+        ctx.set_font_size(16.0);
+        let ly = if y > 24.0 { y - 8.0 } else { y + 20.0 };
+        ctx.move_to(x + 1.0, ly + 1.0);
+        ctx.set_source_rgba(0.0, 0.0, 0.0, 0.85);
+        let _ = ctx.show_text(&text);
+        ctx.move_to(x, ly);
+        ctx.set_source_rgb(1.0, 1.0, 1.0);
+        let _ = ctx.show_text(&text);
+    } else {
+        let text = "Drag to select an area • Enter: save • Esc: cancel";
+        ctx.set_font_size(20.0);
+        if let Ok(ext) = ctx.text_extents(text) {
+            let tx = ((lw - ext.width()) / 2.0).max(0.0);
+            let ty = lh / 2.0;
+            ctx.move_to(tx + 1.0, ty + 1.0);
+            ctx.set_source_rgba(0.0, 0.0, 0.0, 0.85);
+            let _ = ctx.show_text(text);
+            ctx.move_to(tx, ty);
+            ctx.set_source_rgb(1.0, 1.0, 1.0);
+            let _ = ctx.show_text(text);
+        }
+    }
+}
+
+/// One fullscreen selection window per output, each showing that output's
+/// crop of the stitched frame. Drag creates/moves/resizes the selection
+/// (8 handles), arrow keys nudge it (Shift = 10px), Enter confirms
+/// (crops in frame pixels and saves), Esc cancels the whole app.
+#[cfg(feature = "gui")]
+fn show_selection_windows(
+    app: &gtk4::Application,
+    frame: std::rc::Rc<Frame>,
+    outputs: &[printshot_core::OutputInfo],
+    anchor: &gtk4::ApplicationWindow,
+    out: Option<PathBuf>,
+    raw: bool,
+    error_cell: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+) {
+    use gtk4::prelude::*;
+
+    for (i, info) in outputs.iter().enumerate() {
+        let crop = match frame.image.crop(
+            info.image_x,
+            info.image_y,
+            info.image_width,
+            info.image_height,
+        ) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("printshot: gui skip output {i}: crop failed: {e}");
+                continue;
+            }
+        };
+        let state = std::rc::Rc::new(std::cell::RefCell::new(SelState {
+            surface: rgba_to_cairo_surface(&crop),
+            info: *info,
+            selection: None,
+            drag: None,
+        }));
+
+        let area = gtk4::DrawingArea::new();
+        let st_draw = state.clone();
+        area.set_draw_func(move |_area, ctx, w, h| {
+            draw_selection(ctx, &st_draw.borrow(), w as f64, h as f64);
+        });
+
+        // --- Mouse/touch drag: create, move, resize ---
+        let drag = gtk4::GestureDrag::new();
+        let st_b = state.clone();
+        let area_b = area.clone();
+        drag.connect_drag_begin(move |_g, x, y| {
+            let mut st = st_b.borrow_mut();
+            let alloc = area_b.allocation();
+            let (lx, ly) = to_logical(&st, alloc, x, y);
+            let mode = match st.selection {
+                Some(sel) => match hit_handle(sel, lx, ly, 12.0) {
+                    Some(handle) => Drag::Resize {
+                        handle,
+                        start: (lx, ly),
+                        orig: sel,
+                    },
+                    None if inside(sel, lx, ly) => Drag::Move {
+                        start: (lx, ly),
+                        orig: sel,
+                    },
+                    None => Drag::New(lx, ly),
+                },
+                None => Drag::New(lx, ly),
+            };
+            if let Drag::New(_, _) = mode {
+                st.selection = Some((lx, ly, 0.0, 0.0));
+            }
+            st.drag = Some(mode);
+        });
+        let st_u = state.clone();
+        let area_u = area.clone();
+        drag.connect_drag_update(move |_g, dx, dy| {
+            let mut st = st_u.borrow_mut();
+            let alloc = area_u.allocation();
+            let scale_x = st.info.logical_width as f64 / alloc.width().max(1) as f64;
+            let scale_y = st.info.logical_height as f64 / alloc.height().max(1) as f64;
+            let (ddx, ddy) = (dx * scale_x, dy * scale_y);
+            let lw = st.info.logical_width as f64;
+            let lh = st.info.logical_height as f64;
+            match st.drag {
+                Some(Drag::New(x0, y0)) => {
+                    st.selection = Some(rect_from_points(x0, y0, x0 + ddx, y0 + ddy, lw, lh));
+                }
+                Some(Drag::Move { orig, .. }) => {
+                    let nx = (orig.0 + ddx).clamp(0.0, (lw - orig.2).max(0.0));
+                    let ny = (orig.1 + ddy).clamp(0.0, (lh - orig.3).max(0.0));
+                    st.selection = Some((nx, ny, orig.2, orig.3));
+                }
+                Some(Drag::Resize { handle, orig, .. }) => {
+                    st.selection = Some(resize_rect(orig, handle, ddx, ddy, lw, lh));
+                }
+                None => {}
+            }
+            area_u.queue_draw();
+        });
+        let st_e = state.clone();
+        let area_e = area.clone();
+        drag.connect_drag_end(move |_g, _, _| {
+            let mut st = st_e.borrow_mut();
+            st.drag = None;
+            if let Some((_, _, w, h)) = st.selection {
+                if w < 2.0 || h < 2.0 {
+                    st.selection = None;
+                }
+            }
+            area_e.queue_draw();
+        });
+        area.add_controller(drag);
+
+        // --- Window + keyboard ---
+        let window = gtk4::ApplicationWindow::builder()
+            .application(app)
+            .decorated(false)
+            .build();
+        window.set_child(Some(&area));
+
+        let app_quit = app.clone();
+        let keys = gtk4::EventControllerKey::new();
+        keys.connect_key_pressed(move |_, key, _, _| {
+            if key == gtk4::gdk::Key::Escape {
+                app_quit.quit();
+                gtk4::glib::Propagation::Stop
+            } else {
+                gtk4::glib::Propagation::Proceed
+            }
+        });
+        window.add_controller(keys);
+
+        let keys2 = gtk4::EventControllerKey::new();
+        let st_k = state.clone();
+        let area_k = area.clone();
+        let frame_k = frame.clone();
+        let info_k = *info;
+        let out_k = out.clone();
+        let app_k = app.clone();
+        let err_k = error_cell.clone();
+        keys2.connect_key_pressed(move |_, key, _code, mods| {
+            use gtk4::glib::Propagation;
+            let shift = mods.contains(gtk4::gdk::ModifierType::SHIFT_MASK);
+            let step = if shift { 10.0 } else { 1.0 };
+            match key {
+                gtk4::gdk::Key::Return | gtk4::gdk::Key::KP_Enter => {
+                    let sel = st_k.borrow().selection;
+                    if let Some(sel) = sel {
+                        match confirm_selection(&frame_k, &info_k, sel, &out_k, raw) {
+                            Ok(path) => {
+                                eprintln!(
+                                    "printshot: gui selection saved {}x{} -> {}",
+                                    sel.2.round() as i32,
+                                    sel.3.round() as i32,
+                                    path.display()
+                                );
+                                app_k.quit();
+                            }
+                            Err(e) => {
+                                eprintln!("printshot: gui save failed: {e}");
+                                *err_k.lock().unwrap() = Some(e);
+                                app_k.quit();
+                            }
+                        }
+                        Propagation::Stop
+                    } else {
+                        Propagation::Proceed
+                    }
+                }
+                gtk4::gdk::Key::Left
+                | gtk4::gdk::Key::Right
+                | gtk4::gdk::Key::Up
+                | gtk4::gdk::Key::Down => {
+                    let (dx, dy) = match key {
+                        gtk4::gdk::Key::Left => (-step, 0.0),
+                        gtk4::gdk::Key::Right => (step, 0.0),
+                        gtk4::gdk::Key::Up => (0.0, -step),
+                        _ => (0.0, step),
+                    };
+                    let mut st = st_k.borrow_mut();
+                    if let Some(sel) = st.selection {
+                        let lw = st.info.logical_width as f64;
+                        let lh = st.info.logical_height as f64;
+                        let nx = (sel.0 + dx).clamp(0.0, (lw - sel.2).max(0.0));
+                        let ny = (sel.1 + dy).clamp(0.0, (lh - sel.3).max(0.0));
+                        st.selection = Some((nx, ny, sel.2, sel.3));
+                        area_k.queue_draw();
+                        Propagation::Stop
+                    } else {
+                        Propagation::Proceed
+                    }
+                }
+                _ => Propagation::Proceed,
+            }
+        });
+        window.add_controller(keys2);
+
+        match gdk_monitor_at(anchor, i) {
+            Some(monitor) => window.fullscreen_on_monitor(&monitor),
+            None => window.fullscreen(),
+        }
+        eprintln!(
+            "printshot: gui selection window {i} logical={}x{} image={}x{}@{},{}",
+            info.logical_width,
+            info.logical_height,
+            info.image_width,
+            info.image_height,
+            info.image_x,
+            info.image_y
+        );
+        window.present();
+    }
+}
+
+#[cfg(feature = "gui")]
+fn inside(sel: (f64, f64, f64, f64), x: f64, y: f64) -> bool {
+    x >= sel.0 && x <= sel.0 + sel.2 && y >= sel.1 && y <= sel.1 + sel.3
+}
+
+#[cfg(feature = "gui")]
+fn to_logical(st: &SelState, alloc: gtk4::gdk::Rectangle, x: f64, y: f64) -> (f64, f64) {
+    let aw = alloc.width().max(1) as f64;
+    let ah = alloc.height().max(1) as f64;
+    (
+        x * st.info.logical_width as f64 / aw,
+        y * st.info.logical_height as f64 / ah,
+    )
+}
+
+#[cfg(feature = "gui")]
+fn resize_rect(
+    orig: (f64, f64, f64, f64),
+    handle: Handle,
+    dx: f64,
+    dy: f64,
+    lw: f64,
+    lh: f64,
+) -> (f64, f64, f64, f64) {
+    let (ox, oy, ow, oh) = orig;
+    let mut x = ox;
+    let mut y = oy;
+    let mut r = ox + ow;
+    let mut b = oy + oh;
+    match handle {
+        Handle::NW | Handle::W | Handle::SW => x += dx,
+        _ => {}
+    }
+    match handle {
+        Handle::NE | Handle::E | Handle::SE => r += dx,
+        _ => {}
+    }
+    match handle {
+        Handle::NW | Handle::N | Handle::NE => y += dy,
+        _ => {}
+    }
+    match handle {
+        Handle::SW | Handle::S | Handle::SE => b += dy,
+        _ => {}
+    }
+    x = x.clamp(0.0, lw);
+    y = y.clamp(0.0, lh);
+    r = r.clamp(0.0, lw);
+    b = b.clamp(0.0, lh);
+    if r - x < 2.0 {
+        r = (x + 2.0).min(lw);
+    }
+    if b - y < 2.0 {
+        b = (y + 2.0).min(lh);
+    }
+    (x, y, (r - x).max(0.0), (b - y).max(0.0))
+}
+
+#[cfg(feature = "gui")]
+fn gdk_monitor_at(window: &gtk4::ApplicationWindow, idx: usize) -> Option<gtk4::gdk::Monitor> {
+    use gtk4::prelude::*;
+    let display = gtk4::prelude::WidgetExt::display(window);
+    let monitors = display.monitors();
+    let obj = monitors.item(idx as u32)?;
+    obj.downcast::<gtk4::gdk::Monitor>().ok()
+}
+
 /// Frozen-frame overlay spike, window-first flow: present a focused
 /// fullscreen window, export its portal parent identifier, THEN capture
 /// through the portal and show the frozen frame in the window.
@@ -346,14 +817,6 @@ fn run_overlay_capture(args: FullArgs) -> Result<(), String> {
                             &monitors,
                         );
                     }
-                    if out2.is_some() || !raw {
-                        if let Err(e) = save_or_stdout(&outcome.frame, &out2, false) {
-                            eprintln!("printshot: gui save failed: {e}");
-                            *error_cell.lock().unwrap() = Some(e);
-                            app2.quit();
-                            return;
-                        }
-                    }
                     eprintln!(
                         "printshot: gui backend={} {}x{} in {}ms outputs={}",
                         outcome.backend,
@@ -374,14 +837,39 @@ fn run_overlay_capture(args: FullArgs) -> Result<(), String> {
                             o.image_height
                         );
                     }
-                    let texture = gtk4::gdk::MemoryTexture::new(
-                        outcome.frame.image.width as i32,
-                        outcome.frame.image.height as i32,
-                        gtk4::gdk::MemoryFormat::R8g8b8a8,
-                        &gtk4::glib::Bytes::from(&outcome.frame.image.data[..]),
-                        outcome.frame.image.width as usize * 4,
-                    );
-                    picture2.set_paintable(Some(&texture));
+                    if outcome.frame.outputs.is_empty() {
+                        // No monitor geometry (enrichment found none):
+                        // preserve the Phase 0 spike behavior.
+                        if out2.is_some() || !raw {
+                            if let Err(e) = save_or_stdout(&outcome.frame, &out2, false) {
+                                eprintln!("printshot: gui save failed: {e}");
+                                *error_cell.lock().unwrap() = Some(e);
+                                app2.quit();
+                                return;
+                            }
+                        }
+                        let texture = gtk4::gdk::MemoryTexture::new(
+                            outcome.frame.image.width as i32,
+                            outcome.frame.image.height as i32,
+                            gtk4::gdk::MemoryFormat::R8g8b8a8,
+                            &gtk4::glib::Bytes::from(&outcome.frame.image.data[..]),
+                            outcome.frame.image.width as usize * 4,
+                        );
+                        picture2.set_paintable(Some(&texture));
+                    } else {
+                        let outputs = outcome.frame.outputs.clone();
+                        let frame_rc = std::rc::Rc::new(outcome.frame);
+                        window2.close();
+                        show_selection_windows(
+                            &app2,
+                            frame_rc,
+                            &outputs,
+                            &window2,
+                            out2.clone(),
+                            raw,
+                            error_cell.clone(),
+                        );
+                    }
                 }
                 Err(e) => {
                     eprintln!("printshot: gui capture failed: {e}");

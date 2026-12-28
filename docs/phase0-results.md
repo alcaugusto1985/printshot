@@ -48,6 +48,21 @@ matrix runs). Flatpak build + in-sandbox portal capture now validated.
 5. **Outputs enrichment is an app-layer (GDK) responsibility**, not the
    capture layer's — the portal simply does not provide geometry.
 
+## Phase 1 progress
+
+- **Sprint A item 3 — GDK output enrichment** ✅ (`enrich_outputs` in
+  `printshot-core`, applied in the `gui` flow; verified live at scale
+  1.0 on two monitors). `OutputInfo` now also carries the output's
+  pixel offset (`image_x`/`image_y`) inside the stitched frame.
+- **Sprint A item 4 — selection windows** ✅ implemented: one
+  fullscreen window per output showing that output's crop; drag
+  creates/moves, 8 handles resize, arrow keys nudge (Shift = 10px),
+  Enter crops via `frame_pixel_rect` and saves, Esc cancels. Smoke
+  verified (2 windows created, no panics). **Still needs live manual
+  verification**: drag+Enter interaction, `fullscreen_on_monitor`
+  placement on GNOME/Wayland (may stack on the primary monitor), and
+  the 125/150% scaling runs.
+
 ## Still pending (go/no-go gate for Phase 1)
 
 - [x] Real **X11 session** run (XFCE/Xorg, 2026-12-24): valid PNG

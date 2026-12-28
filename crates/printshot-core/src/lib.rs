@@ -119,6 +119,10 @@ pub struct OutputInfo {
     pub logical_height: u32,
     /// Pixels per logical unit for this output (1.0, 1.25, 1.5, 2.0, ...).
     pub scale: f64,
+    /// This output's pixel rectangle inside the (possibly stitched) frame
+    /// image: origin offset + size. `(0, 0)` for single-image frames.
+    pub image_x: u32,
+    pub image_y: u32,
     pub image_width: u32,
     pub image_height: u32,
 }
@@ -140,6 +144,13 @@ impl OutputInfo {
         let w = (((lx + lw) as f64 * s).ceil() as u32).saturating_sub(x);
         let h = (((ly + lh) as f64 * s).ceil() as u32).saturating_sub(y);
         (x, y, w, h)
+    }
+
+    /// Like `logical_to_pixel_rect`, but in coordinates of the (possibly
+    /// stitched) frame image: includes this output's image offset.
+    pub fn frame_pixel_rect(&self, lx: u32, ly: u32, lw: u32, lh: u32) -> (u32, u32, u32, u32) {
+        let (x, y, w, h) = self.logical_to_pixel_rect(lx, ly, lw, lh);
+        (self.image_x + x, self.image_y + y, w, h)
     }
 }
 
@@ -213,6 +224,8 @@ pub fn enrich_outputs(
                 logical_width: m.logical_width,
                 logical_height: m.logical_height,
                 scale: scale_x,
+                image_x: px0,
+                image_y: py0,
                 image_width: px1 - px0,
                 image_height: py1 - py0,
             }
@@ -287,6 +300,8 @@ mod tests {
             logical_width: 800,
             logical_height: 600,
             scale: 1.25,
+            image_x: 0,
+            image_y: 0,
             image_width: 1000,
             image_height: 750,
         };
@@ -329,10 +344,12 @@ mod tests {
         assert_eq!(out.len(), 2);
         assert_eq!((out[0].image_width, out[0].image_height), (1920, 1080));
         assert_eq!((out[1].image_width, out[1].image_height), (1366, 768));
-        // Second monitor's logical origin maps to pixel x=1920.
+        // Second monitor's image offset inside the stitched frame is
+        // x=1920; a full-output logical rect maps there in frame coords.
+        assert_eq!((out[1].image_x, out[1].image_y), (1920, 0));
         assert_eq!(
-            out[1].logical_to_pixel_rect(0, 0, 1366, 768),
-            (0, 0, 1366, 768)
+            out[1].frame_pixel_rect(0, 0, 1366, 768),
+            (1920, 0, 1366, 768)
         );
     }
 
@@ -346,6 +363,7 @@ mod tests {
         );
         assert_eq!((out[0].image_width, out[0].image_height), (1920, 1080));
         assert_eq!((out[1].image_width, out[1].image_height), (1366, 768));
+        assert_eq!((out[0].image_x, out[1].image_x), (0, 1920));
     }
 
     #[test]
